@@ -1,0 +1,12 @@
+gentle-shell-tui-cc
+Copyright (c) 2026 alesierraalta and the gentle-shell-tui-cc contributors. Licensed under the MIT License (see LICENSE).
+
+This package ports the Command Center and diagram concepts of:
+
+  Gentle Shell GPUI (gentle-shell-gpui)
+  https://github.com/Gentleman-Programming/gentle-shell-gpui
+  Commit 38146bc6ba6c3ca5e0a8524e07696f1b1a606b37
+  Copyright (c) 2026 Gentleman Programming and the Gentle Shell GPUI contributors
+  Licensed under the MIT License.
+
+The upstream copyright and permission notice are reproduced in the LICENSE file.

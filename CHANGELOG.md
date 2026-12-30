@@ -1,0 +1,18 @@
+# Changelog
+
+## [0.1.0]
+
+First version.
+
+### Added
+
+- Command Center, opened with `/command-center`, `/cc` or `alt+c`: a live map of Pi sessions grouped by machine, with their state, tasks and subagents.
+- Messages travelling between sessions on the map, with a short note for each message and a panel for notices sent to several sessions.
+- Session panel with a chat summary (what it was last asked, its last steps, what it last said, and any failure) and a **Minimal view** toggle for cards with only name, project and state.
+- One message box to send text, long text (via a private file), attached files and images, keeping unsent drafts across restarts.
+- Answer open questions (including multi-part and multi-select forms when this package is installed in the asking session) and exact permission requests (**Allow once** / **Deny**) from the box.
+- Start a new session (`alt+n`), close one with a 5-minute Undo window, and load or restart ended sessions from their saved files.
+- Other machines on the map through the `src/remote/serve.ts` helper (configured in `pi-command-center.json`, typically over SSH).
+- Voice dictation (`alt+t`), which needs Gentle Shell and its voice model; tested only with a simulated recorder.
+- Two sources of live data, both published by gentle-pi: the desktop feed of `gentle-shell` sessions and the Gentle Tower hub, which also covers plain `pi`.
+- Diagrams: the `tui_diagram` tool draws and updates them in the conversation; `/diagram [id]`, `alt+o` and `/diagram pin` (`alt+i`) open or pin them for keyboard or mouse editing, export and sending edits back to the agent.
