@@ -283,9 +283,9 @@ test("what gentle-pi asks about a profile does not take the place of the open li
 test("enter twice on the list of recipients does not send what is written (C40)", (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   const h = open([session("aa"), session("bb")]);
-  h.press("\x1bw", KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+  h.press("\x1bw", KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
   h.type("half-written");
-  h.press(KEY.esc, "\x1bw", KEY.down, KEY.down, KEY.down, KEY.enter);
+  h.press(KEY.esc, "\x1bw", KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
   h.screen();
   h.press(KEY.enter);
   assert.equal(h.sent.length, 0);

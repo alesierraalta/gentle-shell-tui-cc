@@ -121,19 +121,23 @@ test("text written at the review is not sent as one answer more", (t) => {
   assert.equal((h.sent[0]!.request as { answers: unknown[] }).answers.length, 3);
 });
 
-test("+ New session asks for no folder and leaves the box ready: the session starts where cc was opened", () => {
+test("+ New session asks among the known places and starts where chosen", () => {
   const h = open([session("alpha")]);
   h.click("+ New session");
-  assert.doesNotMatch(h.screen(), /New session in alpha-repo/);
+  assert.match(h.screen(), /New session in here/);
+  assert.match(h.screen(), /New session in alpha-repo/);
+  h.hit(KEY.enter);
   h.type("go");
   h.hit(KEY.enter);
   assert.deepEqual(h.started, [{ cwd: "/work/here", text: "go" }]);
 });
 
-test("the recipient's list has one new session, in the folder cc was opened in", () => {
+test("the recipient's list has one new session per known place, own folder first", () => {
   const h = open([session("alpha"), session("beta")]);
   h.click("New session in here ⌄");
-  assert.equal(h.screen().match(/New session in (alpha|beta)-repo/), null);
+  assert.match(h.screen(), /New session in here/);
+  assert.match(h.screen(), /New session in alpha-repo/);
+  assert.match(h.screen(), /New session in beta-repo/);
 });
 
 /** A new session that did not start, its message kept, and cc then opened in another folder. */
@@ -156,12 +160,12 @@ test("a message kept from an attempt does not start a session in another folder 
   assert.match(h.screen(), /fix the parser/);
 });
 
-test("nor does one set aside and put back there", async () => {
+test("one set aside and put back brings its own folder back", async () => {
   const h = await keptElsewhere((first) => first.center.dispose());
   h.click("Put it back");
+  assert.match(h.screen(), /New session in one\b/);
   h.hit(KEY.enter);
   assert.deepEqual(h.started, []);
-  assert.match(h.screen(), /written for a new session in one\b/);
 });
 
 const RESOURCEFUL = {
@@ -229,16 +233,16 @@ test("a card has a fill that its machine's box does not", () => {
   assert.match(card, /\x1b\[48;5;236m/);
 });
 
-test("what the installed version kept for another folder is not moved, and what it kept for this one is sent", () => {
+test("what the installed version kept for another folder comes back for that folder, never cc's", () => {
   const input = (value: string) => ({ getValue: () => value });
   const bound = { to: null, as: "new" };
   const composer = (folder?: string) => ({ composers: new Map([["text:1", { kind: "new", sessionId: "", name: "a new session", ...(folder ? { folder } : {}), bound, input: input("fix it"), sending: false }]]) });
   const field = { field: input("fix it"), folder: "/work/other", bound };
   for (const kept of [composer("/work/other"), field]) {
     const h = open([session("alpha")], { drafts: carriedOver(kept as never, "pc") });
+    assert.match(h.screen(), /New session in other/);
     h.hit(KEY.enter);
-    assert.deepEqual(h.started, []);
-    assert.match(h.screen(), /written for a new session in other\b/);
+    assert.deepEqual(h.started, [{ cwd: "/work/other", text: "fix it" }]);
   }
   const here = open([session("alpha")], { drafts: carriedOver(composer() as never, "pc") });
   here.hit(KEY.enter);

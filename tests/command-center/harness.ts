@@ -3,7 +3,7 @@ import type { EventBus } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { CommandCenter, type Drafts } from "../../src/command-center/view.ts";
 import type { ActionOutcome, ActionRequest, ActionTarget, QuestionView, SessionView, SkippedFile, SubagentView } from "../../src/protocol/index.ts";
-import type { MachineView } from "../../src/remote/machines.ts";
+import type { MachineView, RemoteFolders, RemoteStartResult } from "../../src/remote/machines.ts";
 import type { Focused, Herdr, Started, Closed, Inspected, Target } from "../../src/herdr/index.ts";
 import type { Staged, StagedImage } from "../../src/attach/stage.ts";
 import type { ClipboardResult } from "../../src/attach/clipboard.ts";
@@ -44,7 +44,7 @@ export const asking = (id: string, q: Partial<QuestionView> = {}) => session(id,
 
 const plain = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 
-export function open(sessions: SessionView[], options: { minimal?: boolean; saveMinimal?: (on: boolean) => void; cols?: number; rows?: number; current?: string; skipped?: SkippedFile[]; theme?: typeof plain; drafts?: Drafts; machines?: MachineView[]; warnings?: string[]; cwd?: string; herdr?: boolean; focus?: Focused; machine?: string; file?: (id: string) => string | null; pane?: () => "there" | "gone" | "unknown"; inspect?: Inspected | ((target: Target) => Inspected); events?: Pick<EventBus, "emit">; stage?: (machine: string, text: string, options: { signal: AbortSignal }) => Promise<Staged>; clipboard?: () => Promise<ClipboardResult>; stageImage?: (machine: string, image: { bytes: Buffer; mimeType: ImageMime }, options: { signal: AbortSignal }) => Promise<StagedImage> } = {}) {
+export function open(sessions: SessionView[], options: { minimal?: boolean; saveMinimal?: (on: boolean) => void; cols?: number; rows?: number; current?: string; skipped?: SkippedFile[]; theme?: typeof plain; drafts?: Drafts; machines?: MachineView[]; warnings?: string[]; cwd?: string; herdr?: boolean; workspaceFolders?: () => Promise<string[]>; focus?: Focused; machine?: string; file?: (id: string) => string | null; pane?: () => "there" | "gone" | "unknown"; inspect?: Inspected | ((target: Target) => Inspected); events?: Pick<EventBus, "emit">; stage?: (machine: string, text: string, options: { signal: AbortSignal }) => Promise<Staged>; clipboard?: () => Promise<ClipboardResult>; stageImage?: (machine: string, image: { bytes: Buffer; mimeType: ImageMime }, options: { signal: AbortSignal }) => Promise<StagedImage>; remoteFolders?: (machine: string, prefix?: string, options?: { signal?: AbortSignal }) => Promise<RemoteFolders>; startRemoteSession?: (machine: string, cwd: string, text: string | null, options?: { requestId?: string; signal?: AbortSignal }) => Promise<RemoteStartResult> } = {}) {
   const state = { sessions, machines: options.machines, skipped: options.skipped ?? [], cols: options.cols ?? 80, rows: options.rows ?? 40, closed: 0, renders: 0, watching: false };
   const sent: Array<{ target: ActionTarget & { machine: string | null }; request: ActionRequest }> = [];
   const settlers: Array<(outcome: ActionOutcome) => void> = [];
@@ -67,6 +67,7 @@ export function open(sessions: SessionView[], options: { minimal?: boolean; save
     resume: (cwd, file, live) => { resumed.push({ cwd, file, live: live.map((s) => s.id) }); return new Promise((resolve) => resumes.push(resolve)); },
     inspect: async (target) => typeof options.inspect === "function" ? options.inspect(target) : options.inspect ?? "session",
     pane: async () => options.pane?.() ?? "there",
+    ...(options.workspaceFolders ? { workspaceFolders: options.workspaceFolders } : {}),
   };
   const center = new CommandCenter({
     theme: options.theme ?? plain,
@@ -81,6 +82,8 @@ export function open(sessions: SessionView[], options: { minimal?: boolean; save
     herdr: options.herdr === false ? null : herdr,
     sessionFile: options.file,
     warnings: options.warnings,
+    remoteFolders: options.remoteFolders,
+    startRemoteSession: options.startRemoteSession,
     minimal: options.minimal,
     saveMinimal: options.saveMinimal,
     open: async (at) => { opened.push(at); return true; },

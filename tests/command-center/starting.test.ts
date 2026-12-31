@@ -27,7 +27,7 @@ test("a session that is up but idle without a turn has not taken it: the text st
   const ui = await start(t);
   ui.update([session("aaa"), born()]);
   assert.doesNotMatch(ui.screen(), /took your message/);
-  assert.match(ui.screen(), /“agree” is up but hasn't shown your message: “make the two/);
+  assert.match(ui.screen(), /Waiting for “agree” to show your message: “make the two/);
   t.mock.timers.tick(1000);
   ui.click("Open it");
   await ui.tick();
@@ -57,7 +57,7 @@ test("a pane gone before the session showed anything gives the text back", async
   assert.match(ui.screen(), /Starting a session in here/);
   pane = "gone";
   await later(ui, t);
-  assert.match(ui.screen(), /A session couldn't start in this workspace's folder\. Your message is still here\./);
+  assert.match(ui.screen(), /A session couldn't start in \/work\/here\. Your message is still here\./);
   assert.match(ui.screen(), /❯ make the two chats agree/);
   assert.equal(ui.started.length, 1);
 });

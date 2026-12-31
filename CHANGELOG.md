@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- Choose where a new session starts from the recipient menu or **+ New session** (`alt+n`): known folders on this machine, **Another folder…** with path completion, or another configured machine (text only, when the helper there is up to date).
+- The `open_session` tool lets an interactive root session open another session in a named repository on request (needs Herdr).
+- Notices while the Command Center is closed: one short notice in the chat in front when another session on this machine needs you or fails.
+- Updated first screen with `What do you want to get done?`, the box with its place, and three starter ideas.
+
+### Changed
+
+- Drafts for new sessions keep both their folder and their machine so they never start in another destination unseen.
+- Machines with an incompatible protocol version are retried every 5 minutes instead of every 30 seconds, and say which side to update.
+
+### Fixed
+
+- A message too large for another machine now says so and keeps your text and images.
+- Kept and returned message lines for another machine now name that machine (including when a remote session start is uncertain).
+
 ## [0.1.1]
 
 ### Fixed

@@ -4,7 +4,22 @@ import { hostname } from "node:os";
 import { copyToClipboard, type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { readClipboardImage } from "../src/attach/clipboard.ts";
 import { stage } from "../src/attach/stage.ts";
-import { needsYou, noteFinished } from "../src/command-center/fleet.ts";
+import {
+  awayStateDir,
+  checkHerdrFocused,
+  claimNotice,
+  createAwayState,
+  diffAway,
+  formatAwayNotice,
+  isClaimed,
+  keepPending,
+  markSeen,
+  pruneOverPending,
+  readFocus,
+  recordFocus,
+} from "../src/command-center/away.ts";
+import { askedOf, needsYou, noteFinished } from "../src/command-center/fleet.ts";
+import { failedOf } from "../src/command-center/outcomes.ts";
 import { attachStore, Launches } from "../src/command-center/launches.ts";
 import { systemOpener } from "../src/command-center/open.ts";
 import { createFirstPromptTitles } from "../src/command-center/titles.ts";
@@ -25,26 +40,89 @@ const POLL_MS = 10_000;
 // gentle-pi resolves the home it publishes to in this order.
 const sourceDirs = () => ({ agentDir: process.env.GENTLE_PI_AGENT_HOME || getAgentDir(), hubDir: towerHubDir() });
 
-export default function commandCenter(pi: ExtensionAPI): void {
+export interface CommandCenterOptions {
+  checkHerdr?: (paneId: string) => Promise<boolean>;
+}
+
+export default function commandCenter(pi: ExtensionAPI, options: CommandCenterOptions = {}): void {
+  const isHerdrFocused = options.checkHerdr ?? checkHerdrFocused;
   let close: (() => void) | undefined;
   // On the process, not the extension instance: a reload or a session switch loads it again. Never on disk.
   const kept = globalThis as { [DRAFTS]?: Drafts };
   const drafts = (kept[DRAFTS] = carriedOver(kept[DRAFTS], hostname()));
 
   const launches = (drafts.launches ??= new Launches());
+  const away = createAwayState();
+  const awayReaders = new Map<string, ReturnType<typeof createTranscriptReader>>();
 
   let poll: ReturnType<typeof setInterval> | undefined;
 
+  let checkingHerdr = false;
+
+  const deliverAway = (ctx: ExtensionContext, stateDir: string) => {
+    const fresh = away.pending.splice(0).filter((e) => claimNotice(stateDir, e.id));
+    if (fresh.length && ctx.ui.notify) {
+      const { text, level } = formatAwayNotice(fresh);
+      ctx.ui.notify(text, level);
+    }
+  };
+
   /** The other sessions that need the user. The overlay shows its own, so nothing is read while it is open. */
-  const count = (ctx: ExtensionContext) => {
+  const count = (ctx: ExtensionContext, preRead?: SessionView[]) => {
     if (close) return;
     const own = ctx.sessionManager.getSessionId();
     const machine = hostname();
-    const { sessions } = readAllSessions({ ...sourceDirs(), machine });
+    const dirs = sourceDirs();
+    const rawSessions = preRead ?? readAllSessions({ ...dirs, machine }).sessions;
+    const readerKey = `${dirs.agentDir}\0${ctx.sessionManager.getSessionDir() || ""}`;
+    let withTranscripts = awayReaders.get(readerKey);
+    if (!withTranscripts) {
+      withTranscripts = createTranscriptReader({ agentDir: dirs.agentDir, sessionDir: ctx.sessionManager.getSessionDir() || null });
+      awayReaders.set(readerKey, withTranscripts);
+    }
+    const sessions = preRead ? rawSessions : withTranscripts(rawSessions);
+    const current = sessionKey({ machine, id: own });
     // The count stays local: nothing is held open to other machines while the Command Center is closed.
-    noteFinished(drafts.finished, sessions, sessionKey({ machine, id: own }), (name) => name === machine);
+    noteFinished(drafts.finished, sessions, current, (name) => name === machine);
     const asking = sessions.filter((s) => s.id !== own && needsYou(s)).length;
     ctx.ui.setStatus(STATUS, asking ? ctx.ui.theme.fg("warning", `Command Center · ${asking} need${asking === 1 ? "s" : ""} you`) : undefined);
+
+    const stateDir = awayStateDir(dirs.agentDir);
+    const ownSession = sessions.find((s) => sessionKey(s) === current);
+    const ownIds: string[] = [];
+    if (ownSession) {
+      if (needsYou(ownSession)) ownIds.push(`ask:${current}:${ownSession.question ? askedOf(ownSession) : `blocked:${ownSession.turns ?? "u"}`}`);
+      const why = failedOf(ownSession);
+      if (why) ownIds.push(`fail:${current}:${ownSession.turns ?? "u"}:${why}`);
+    }
+    const unclaimedOwnIds = ownIds.filter((id) => !isClaimed(stateDir, id));
+    const claimOwnIfFocused = () => {
+      for (const id of unclaimedOwnIds) claimNotice(stateDir, id);
+    };
+
+    pruneOverPending(away, sessions);
+    keepPending(away, diffAway(away, sessions, current), Date.now());
+    // Drop already-claimed events before asking Herdr.
+    away.pending = away.pending.filter((e) => !isClaimed(stateDir, e.id));
+
+    const paneId = process.env.HERDR_PANE_ID;
+    if (paneId) {
+      if (!away.pending.length && !unclaimedOwnIds.length) return;
+      if (checkingHerdr) return;
+      checkingHerdr = true;
+      void isHerdrFocused(paneId).then((focused) => {
+        checkingHerdr = false;
+        if (!close && focused) {
+          claimOwnIfFocused();
+          if (away.pending.length) deliverAway(ctx, stateDir);
+        }
+      });
+      return;
+    }
+    if (readFocus(stateDir)?.sessionId === own) {
+      claimOwnIfFocused();
+      if (away.pending.length) deliverAway(ctx, stateDir);
+    }
   };
 
   let compacting = false;
@@ -117,6 +195,8 @@ export default function commandCenter(pi: ExtensionAPI): void {
           copy: copyToClipboard,
           clipboard: () => readClipboardImage(),
           stageImage: (name, image, options) => others?.stageImage(name, image, options) ?? Promise.resolve({ ok: false, reason: "unavailable", words: "Its machine is out of reach. Your message is still here." }),
+          remoteFolders: (name, prefix, options) => others?.folders(name, prefix, options) ?? Promise.resolve({ ok: false, code: "unavailable", message: "That machine is not connected." }),
+          startRemoteSession: (name, cwd, text, options) => others?.startSession(name, cwd, text, options) ?? Promise.resolve({ ok: false, unknown: false, code: "unavailable", message: "That machine is not connected." }),
           read: () => {
             const { sessions, skipped } = readAllSessions({ ...dirs, machine });
             const local = { sessions: titled(withExchanges(sessions.map((s) => (s.id === ctx.sessionManager.getSessionId() ? own(ctx, s) : s)))), skipped };
@@ -138,7 +218,11 @@ export default function commandCenter(pi: ExtensionAPI): void {
     } finally {
       leave();
       close = undefined;
-      if (poll) count(ctx);
+      if (poll) {
+        const { sessions } = readAllSessions({ ...dirs, machine });
+        markSeen(away, sessions, sessionKey({ machine, id: ctx.sessionManager.getSessionId() }), awayStateDir(dirs.agentDir));
+        count(ctx, sessions);
+      }
     }
   };
 
@@ -146,6 +230,10 @@ export default function commandCenter(pi: ExtensionAPI): void {
     pi.registerCommand(name, { description: "See every live Pi session, answer its questions and send it messages", handler: (_args, ctx) => open(ctx) });
   }
   pi.registerShortcut("alt+c", { description: "Open the Command Center", handler: open });
+  pi.on("input", (event, ctx) => {
+    if (ctx.mode !== "tui" || event.source !== "interactive") return;
+    recordFocus(awayStateDir(sourceDirs().agentDir), ctx.sessionManager.getSessionId());
+  });
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
     launches.notify = (said) => ctx.ui.notify(said, "info");

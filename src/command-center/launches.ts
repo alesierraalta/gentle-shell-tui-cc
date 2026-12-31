@@ -1,11 +1,77 @@
 // What outlives the overlay: unsent text on disk, a new session's first message until there is proof of it,
 // and sessions being closed or started again. The view draws it and takes the presses.
-import { openDrafts, type DraftsProblem, type SavedDrafts, type SavedMessage } from "../drafts/store.ts";
+import { openDrafts, parseNewBound, REMOTE_NEW_PREFIX, type DraftsProblem, type SavedDrafts, type SavedMessage } from "../drafts/store.ts";
+export { parseNewBound, REMOTE_NEW_PREFIX };
 import type { Closed, Herdr, Target } from "../herdr/index.ts";
 import type { SessionView } from "../protocol/index.ts";
 import { sessionKey } from "../protocol/sessions.ts";
+import { oneLine } from "./text.ts";
 import { isTurn, needsYou } from "./fleet.ts";
+import { placeName, realPathOf } from "./places.ts";
 import type { Composer, Drafts } from "./view.ts";
+
+/** Where a new session starts: machine (null for this machine) and folder path. */
+export interface Destination {
+  readonly machine: string | null;
+  readonly folder: string;
+}
+
+/** One place that compares two destinations: real paths only for this machine, exact text for another. */
+export function sameDestination(a: Destination, b: Destination): boolean {
+  if (a.machine !== b.machine) return false;
+  if (a.machine !== null) return a.folder === b.folder;
+  return realPathOf(a.folder) === realPathOf(b.folder);
+}
+
+/** One place that says which local folder relative paths start from. */
+export function localBaseOf(d: Destination, localCwd: string): string {
+  return d.machine === null ? d.folder : localCwd;
+}
+
+/** One place that formats a destination for people. */
+export function formatDestination(d: Destination): string {
+  const name = placeName(d.folder);
+  return d.machine ? `on ${oneLine(d.machine)} in ${name}` : `in ${name}`;
+}
+
+/** One place that extracts the destination of a new-session composer, if any. */
+export function destinationOf(c: Composer): Destination | null {
+  const target = parseNewBound(c.bound?.as);
+  if (!target) return null;
+  return { machine: c.machine ?? target.machine ?? null, folder: target.folder };
+}
+
+/** One place that derives both bound and destination of a kept or saved draft. */
+export function draftTarget(
+  bound: { to: string | null; as: string; held?: boolean } | null | undefined,
+  machine?: string | null,
+  folder?: string | null,
+): { bound: { to: string | null; as: string; held?: boolean } | null; destination: Destination | null } {
+  if (bound?.to) return { bound, destination: null };
+  const parsed = parseNewBound(bound?.as);
+  if (parsed) return { bound: bound ?? null, destination: { machine: machine ?? parsed.machine ?? null, folder: parsed.folder } };
+  if (folder) {
+    return {
+      bound: { ...bound, to: null, as: formatNewBound(folder, machine) },
+      destination: { machine: machine ?? null, folder },
+    };
+  }
+  if (machine) {
+    return {
+      bound: { ...bound, to: null, as: `${REMOTE_NEW_PREFIX}${machine}`, held: true },
+      destination: null,
+    };
+  }
+  if (bound?.as.startsWith(REMOTE_NEW_PREFIX)) {
+    return { bound: { ...bound, held: true }, destination: null };
+  }
+  return { bound: bound ?? null, destination: null };
+}
+
+/** One place that derives the destination of a kept or saved draft. */
+export function draftDestination(bound: { to: string | null; as: string } | null | undefined, machine?: string | null, folder?: string | null): Destination | null {
+  return draftTarget(bound, machine, folder).destination;
+}
 
 export type FileOf = (id: string, cwd: string) => string | null;
 
@@ -41,9 +107,21 @@ function restore(drafts: Drafts, from: SavedDrafts, machine: string): void {
     drafts.field.setText(box.text, box.images, box.files);
     drafts.to = box.to;
     drafts.bound = box.bound;
+    if (!box.to) drafts.destination = draftDestination(box.bound);
   } else if (box) {
-    const [at, sessionId] = box.to ? (JSON.parse(box.to.key) as [string, string]) : [machine, ""];
-    add({ kind: box.to ? "message" : "new", sessionId, ...(at === machine ? {} : { machine: at }), name: box.to?.name ?? "a new session", ...(box.to?.agent ? { agent: box.to.agent } : {}), bound: box.bound, returned: true, ...(box.images ? { images: box.images } : {}) , ...(box.files ? { files: box.files } : {}) }, box.text);
+    const target = !box.to ? parseNewBound(box.bound?.as) : null;
+    const [at, sessionId] = box.to ? (JSON.parse(box.to.key) as [string, string]) : [target?.machine ?? machine, ""];
+    add({
+      kind: box.to ? "message" : "new",
+      sessionId,
+      ...(at === machine ? {} : { machine: at }),
+      name: box.to?.name ?? (target ? `a new session ${formatDestination(target)}` : "a new session"),
+      ...(box.to?.agent ? { agent: box.to.agent } : {}),
+      bound: box.bound,
+      returned: true,
+      ...(box.images ? { images: box.images } : {}),
+      ...(box.files ? { files: box.files } : {}),
+    }, box.text);
   }
   for (const m of from.messages) {
     const starting = m.state === "starting" && m.pane !== undefined;
@@ -83,8 +161,16 @@ export function keepDrafts(drafts: Drafts, machine: string, now = false): void {
 
 // ---- A new session's first message ----
 
-const STARTED_REFUSED = "A session couldn't start in this workspace's folder. Your message is still here.";
-export const STARTED_UNKNOWN = "Herdr didn't say whether the session started. Look there before you send it again: your message is still here.";
+function startedRefused(c: Composer): string {
+  const target = parseNewBound(c.bound?.as);
+  const folder = target?.folder || undefined;
+  const machine = c.machine ?? target?.machine ?? null;
+  if (machine && folder) return `A session couldn't start on ${machine} in ${folder}. Your message is still here.`;
+  if (folder) return `A session couldn't start in ${folder}. Your message is still here.`;
+  if (machine) return `A session couldn't start on ${machine}. Your message is still here.`;
+  return "A session couldn't start. Your message is still here.";
+}
+export const STARTED_UNKNOWN = "Herdr didn't say whether the session started. Look there before you send it again: your message is kept below.";
 const STOPPED = "Its agent isn't running. Start it again and send your message, which is still here.";
 
 /** Shown as starting: Herdr gave it a pane, and nothing has been told against it. */
@@ -97,14 +183,31 @@ export function hold(c: Composer): void {
   c.returned = true;
   if (c.bound) c.bound = { ...c.bound, held: true };
 }
+/** Unambiguous bound meaning for a new session: local stays `"new <path>"`; remote is `"new-on <machine>\\0<path>"` so older cc holds it instead of treating it as local. */
+export function formatNewBound(folder: string, machine?: string | null): string {
+  return machine ? `${REMOTE_NEW_PREFIX}${machine}\0${folder}` : `new ${folder}`;
+}
+
 /** The folder a new session was started in. */
-export const folderOf = (c: Composer): string | null => (c.bound?.as.startsWith("new ") ? c.bound.as.slice(4) : null);
+export const folderOf = (c: Composer): string | null => parseNewBound(c.bound?.as)?.folder ?? null;
 
-/** The session in a new session's pane, on this machine. A pane kept from an earlier run must also be of its folder. */
-export const sessionAt = (c: Composer, sessions: SessionView[], machine: string): SessionView | undefined =>
-  sessions.find((s) => s.herdr?.paneId === c.pane && (!s.machine || s.machine === machine) && (!c.sessionId || s.id === c.sessionId) && (!c.restored || s.project.cwd === folderOf(c)));
+/** The remote machine a new session was started on, or null for this machine. */
+export const remoteMachineOf = (c: Composer): string | null => c.machine ?? parseNewBound(c.bound?.as)?.machine ?? null;
 
-/** Drops what a session is now known to have: it published a turn, or its file is there. */
+/** Exact prompt match for a session already matched by its pane. */
+const hasPrompt = (s: SessionView, prompt: string): boolean => {
+  if (!prompt) return false;
+  if (s.recent?.asked === prompt) return true;
+  return s.messages.some((m) => isTurn(m) && m.from === "user" && m.text === prompt);
+};
+
+/** The session in a new session's pane, on its target machine. A pane kept from an earlier run must also be of its folder. */
+export const sessionAt = (c: Composer, sessions: SessionView[], machine: string): SessionView | undefined => {
+  const target = c.machine ?? machine;
+  return sessions.find((s) => s.herdr?.paneId === c.pane && (s.machine ? s.machine === target : target === machine) && (!c.sessionId || s.id === c.sessionId) && (!c.restored || s.project.cwd === folderOf(c)));
+};
+
+/** Drops what a session is now known to have: it published a turn, its prompt, or its file is there. */
 export function proven(drafts: Drafts, sessions: SessionView[], machine: string, file: FileOf | undefined): boolean {
   let any = false;
   for (const [id, c] of drafts.composers) {
@@ -112,7 +215,12 @@ export function proven(drafts: Drafts, sessions: SessionView[], machine: string,
     const session = sessionAt(c, sessions, machine);
     if (!session) continue;
     if (c.sessionId !== session.id) { c.sessionId = session.id; any = true; }
-    if (!session.messages.some(isTurn) && !session.said && !file?.(session.id, session.project.cwd)) continue;
+    const delivered = (session.turns !== undefined && session.turns > 0)
+      || session.messages.some(isTurn)
+      || Boolean(session.said)
+      || hasPrompt(session, c.input.getValue())
+      || Boolean(file?.(session.id, session.project.cwd));
+    if (!delivered) continue;
     drafts.composers.delete(id);
     any = true;
   }
@@ -127,12 +235,12 @@ export async function lostPanes(drafts: Drafts, sessions: () => SessionView[], m
   const lost: Array<{ entry: [string, Composer]; why: string }> = [];
   for (const entry of [...drafts.composers]) {
     const [id, c] = entry;
-    if (!waiting(c) || c.unsent || c.sending || sessionAt(c, sessions(), machine)) continue;
+    if (!waiting(c) || c.unsent || c.sending || (c.machine && c.machine !== machine) || sessionAt(c, sessions(), machine)) continue;
     const pane = herdr ? await herdr.pane(c.pane!) : "unknown";
     if (pane === "there" || drafts.composers.get(id) !== c || !waiting(c) || sessionAt(c, sessions(), machine)) continue;
     // One that was up may have got it, and so may one nothing is known of.
     c.maybe = pane === "unknown" || c.sessionId !== "";
-    c.failed = pane === "unknown" ? STARTED_UNKNOWN : c.sessionId !== "" ? STOPPED : STARTED_REFUSED;
+    c.failed = pane === "unknown" ? STARTED_UNKNOWN : c.sessionId !== "" ? STOPPED : startedRefused(c);
     if (pane === "gone") { c.returned = !c.maybe; delete c.pane; }
     lost.push({ entry, why: c.failed });
   }
@@ -352,7 +460,7 @@ export class Launches {
       if (started.ok) { launch.pane = started.paneId; return; }
       launch.state = started.unknown ? "unknown" : "failed";
       launch.why = started.unknown ? "Herdr didn't say whether it started. Look there before you try again."
-        : started.why === "That folder is gone" ? "A session couldn't start in that folder." : `Its tab couldn't open. ${started.why}`;
+        : started.why === "That folder is gone" ? `A session couldn't start in ${entry.cwd}.` : `Its tab couldn't open. ${started.why}`;
       this.tell(undefined);
     });
   }

@@ -22,7 +22,7 @@ test("says hello, then the whole read with transcript exchanges", async () => {
   transcript(dirs, "s1", [{ from: "s2", text: "hola" }]);
   const h = start(dirs);
   const first = await until(() => data(h)[0], 8000, "sessions");
-  assert.deepEqual({ ...h.lines[0], now: 0 }, { type: "hello", version: 1, hostname: hostname(), platform: process.platform, stages: true, images: true, now: 0 });
+  assert.deepEqual({ ...h.lines[0], now: 0 }, { type: "hello", version: 1, hostname: hostname(), platform: process.platform, stages: true, images: true, startSession: true, now: 0 });
   assert.ok(Math.abs(h.lines[0].now - Date.now()) < 5000);
   assert.equal(first.sessions[0].id, "s1");
   assert.equal(first.sessions[0].messages[0].text, "hola");
@@ -247,4 +247,135 @@ test("T41a forwards digest for dialog- tool_permission and rejects dialog- witho
     via: "session",
     digest: "sha256:serve-digest",
   });
+});
+
+test("folders and start_session work through serve.ts with a fake Herdr socket and temporary HOME", async () => {
+  const { chmodSync } = await import("node:fs");
+  const { createServer } = await import("node:net");
+  const dirs = machineDirs();
+  const fakeHome = tempDir();
+  const projectA = join(fakeHome, "proj-alpha");
+  const projectB = join(fakeHome, "proj-beta");
+  const binDir = join(fakeHome, "bin");
+  const configDir = join(fakeHome, ".config", "herdr");
+  mkdirSync(projectA, { recursive: true });
+  mkdirSync(projectB, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(binDir, "pi"), "#!/bin/sh\n");
+  chmodSync(join(binDir, "pi"), 0o755);
+
+  const requests: any[] = [];
+  const socket = join(configDir, "herdr.sock");
+  const server = createServer((c) => c.on("data", (buf) => {
+    const req = JSON.parse(String(buf));
+    requests.push(req);
+    c.end(`${JSON.stringify({ id: req.id, result: { layout: { tab_id: "w1:t9", focused_pane_id: "w1:p9" } } })}\n`);
+  })).on("error", () => {});
+  await new Promise<void>((done) => server.listen(socket, done));
+
+  const savedEnv = { HOME: process.env.HOME, PATH: process.env.PATH, HERDR_ENV: process.env.HERDR_ENV, HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH };
+  process.env.HOME = fakeHome;
+  process.env.PATH = binDir;
+  delete process.env.HERDR_ENV;
+  delete process.env.HERDR_SOCKET_PATH;
+  const h = start(dirs);
+  if (savedEnv.HOME === undefined) delete process.env.HOME; else process.env.HOME = savedEnv.HOME;
+  if (savedEnv.PATH === undefined) delete process.env.PATH; else process.env.PATH = savedEnv.PATH;
+  if (savedEnv.HERDR_ENV === undefined) delete process.env.HERDR_ENV; else process.env.HERDR_ENV = savedEnv.HERDR_ENV;
+  if (savedEnv.HERDR_SOCKET_PATH === undefined) delete process.env.HERDR_SOCKET_PATH; else process.env.HERDR_SOCKET_PATH = savedEnv.HERDR_SOCKET_PATH;
+
+  try {
+    await until(() => data(h)[0], 8000, "sessions");
+    h.say({ id: 20, request: { kind: "folders", prefix: `${fakeHome}/proj-` } });
+    const fOutcome = await until(() => reply(h, 20), 8000, "folders outcome");
+    assert.equal(fOutcome.outcome.status, "accepted");
+    assert.deepEqual(fOutcome.outcome.data.completions, [`${projectA}/`, `${projectB}/`]);
+    assert.equal(fOutcome.outcome.data.truncated, false);
+
+    h.say({ id: 21, request: { kind: "start_session", requestId: "req-1", cwd: "relative/path", text: "hi" } });
+    h.say({ id: 22, request: { kind: "start_session", requestId: "req-2", cwd: projectA, text: "   " } });
+    h.say({ id: 23, request: { kind: "start_session", requestId: "req-3", cwd: projectA, text: "@notes" } });
+    h.say({ id: 24, request: { kind: "start_session", requestId: "req-3", cwd: projectA, text: "@notes" } });
+    await until(() => reply(h, 24), 8000, "start outcome");
+
+    assert.equal(reply(h, 21)?.outcome.status, "rejected");
+    assert.equal(reply(h, 22)?.outcome.status, "rejected");
+    assert.deepEqual(reply(h, 23)?.outcome, { status: "accepted", data: { tabId: "w1:t9", paneId: "w1:p9" } });
+    assert.deepEqual(reply(h, 24)?.outcome, { status: "accepted", data: { tabId: "w1:t9", paneId: "w1:p9" } });
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].params.root.command, [join(binDir, "pi"), "--", " @notes"]);
+    const sentPathParts = String(requests[0].params.root.env.PATH ?? "").split(":");
+    assert.ok(sentPathParts.includes(join(fakeHome, ".local", "bin")));
+    assert.ok(sentPathParts.includes(join(fakeHome, ".npm-global", "bin")));
+    assert.ok(sentPathParts.includes(join(process.execPath, "..")));
+  } finally {
+    server.close();
+  }
+});
+
+test("folders filters control-character paths and marks incomplete/truncated, and start_session refuses control-character cwd", async () => {
+  const { chmodSync } = await import("node:fs");
+  const { createServer } = await import("node:net");
+  const dirs = machineDirs();
+  const fakeHome = tempDir();
+  const ctrlDir = join(fakeHome, "bad\x01dir");
+  const goodDir = join(fakeHome, "gooddir");
+  const binDir = join(fakeHome, "bin");
+  const configDir = join(fakeHome, ".config", "herdr");
+  mkdirSync(ctrlDir, { recursive: true });
+  mkdirSync(goodDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(binDir, "pi"), "#!/bin/sh\n");
+  chmodSync(join(binDir, "pi"), 0o755);
+
+  const ctrlSaved = join(dirs.agentDir, "sessions", "bad");
+  const goodSaved = join(dirs.agentDir, "sessions", "good");
+  mkdirSync(ctrlSaved, { recursive: true, mode: 0o700 });
+  mkdirSync(goodSaved, { recursive: true, mode: 0o700 });
+  writeFileSync(join(ctrlSaved, "2026-01-01T00-00-00-000Z_ctrl.jsonl"), `${JSON.stringify({ type: "session", cwd: ctrlDir })}\n`, { mode: 0o600 });
+  writeFileSync(join(goodSaved, "2026-01-01T00-00-00-000Z_good.jsonl"), `${JSON.stringify({ type: "session", cwd: goodDir })}\n`, { mode: 0o600 });
+
+  const requests: any[] = [];
+  const socket = join(configDir, "herdr.sock");
+  const server = createServer((c) => c.on("data", (buf) => {
+    const req = JSON.parse(String(buf));
+    requests.push(req);
+    c.end(`${JSON.stringify({ id: req.id, result: { layout: { tab_id: "w1:t9", focused_pane_id: "w1:p9" } } })}\n`);
+  })).on("error", () => {});
+  await new Promise<void>((done) => server.listen(socket, done));
+
+  const savedEnv = { HOME: process.env.HOME, PATH: process.env.PATH, HERDR_ENV: process.env.HERDR_ENV, HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH };
+  process.env.HOME = fakeHome;
+  process.env.PATH = binDir;
+  delete process.env.HERDR_ENV;
+  delete process.env.HERDR_SOCKET_PATH;
+  const h = start(dirs);
+  if (savedEnv.HOME === undefined) delete process.env.HOME; else process.env.HOME = savedEnv.HOME;
+  if (savedEnv.PATH === undefined) delete process.env.PATH; else process.env.PATH = savedEnv.PATH;
+  if (savedEnv.HERDR_ENV === undefined) delete process.env.HERDR_ENV; else process.env.HERDR_ENV = savedEnv.HERDR_ENV;
+  if (savedEnv.HERDR_SOCKET_PATH === undefined) delete process.env.HERDR_SOCKET_PATH; else process.env.HERDR_SOCKET_PATH = savedEnv.HERDR_SOCKET_PATH;
+
+  try {
+    await until(() => data(h)[0], 8000, "sessions");
+    // Known folder with control character is left out and incomplete is true.
+    // Completion with control character is left out and truncated is true.
+    h.say({ id: 30, request: { kind: "folders", prefix: `${fakeHome}/bad` } });
+    const fOutcome = await until(() => reply(h, 30), 8000, "folders outcome");
+    assert.equal(fOutcome.outcome.status, "accepted");
+    assert.deepEqual(fOutcome.outcome.data.repos.map((r: any) => r.path), [goodDir]);
+    assert.equal(fOutcome.outcome.data.incomplete, true);
+    assert.deepEqual(fOutcome.outcome.data.completions, []);
+    assert.equal(fOutcome.outcome.data.truncated, true);
+
+    // start_session refuses a cwd with a control character though the folder exists, and starts nothing.
+    h.say({ id: 31, request: { kind: "start_session", requestId: "req-ctrl", cwd: ctrlDir, text: "hi" } });
+    const sOutcome = await until(() => reply(h, 31), 8000, "start_session ctrl outcome");
+    assert.equal(sOutcome.outcome.status, "rejected");
+    assert.equal(sOutcome.outcome.code, "invalid_folder");
+    assert.equal(requests.length, 0);
+  } finally {
+    server.close();
+  }
 });

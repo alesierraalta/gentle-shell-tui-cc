@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { loadMachines } from "../../src/remote/config.ts";
 import { receivedRead } from "../../src/protocol/received.ts";
 import { createMachines, type Machines, type MachineConfig, type MachinesOptions, mergeMachines, sessionKey } from "../../src/remote/machines.ts";
+import { isCleanFolderPath, MAX_REMOTE_PATH } from "../../src/remote/wire.ts";
 import { choiceQuestion, fakeInboxOwner, tempDir } from "../protocol/fixtures.ts";
 import { fake, HELLO, helperCommand, machineDirs, publishSession, transcript, until } from "./helpers.ts";
 
@@ -217,7 +218,26 @@ test("another protocol version is incompatible and nothing of it is read", async
   const m = start([{ name: "a", command: fake(code) }]);
   const got = await until(() => { const s = state(m, "a"); return s?.status === "incompatible" && s; }, 8000, "incompatible");
   assert.deepEqual(got.sessions, []);
-  assert.match(got.reason!, /version 2/);
+  assert.match(got.reason!, /protocol 2 > 1; update gentle-shell-tui-cc here/);
+});
+
+test("incompatible version names which side is older and retries rarely", async () => {
+  const log = join(tempDir(), "incompat-starts");
+  const countCode = (ver: string) => `const fs = require("node:fs"); fs.appendFileSync(process.argv[1], Date.now() + "\\n");
+    process.stdout.write(JSON.stringify({ type: "hello", version: ${ver}, hostname: "x", now: 1 }) + "\\n"); ${STAY}`;
+  const m = start([
+    { name: "older", command: fake(countCode("0"), log) },
+    { name: "unknown", command: fake(`process.stdout.write(JSON.stringify({ type: "hello", version: "x", hostname: "x", now: 1 }) + "\\n"); ${STAY}`) },
+  ], { maxRetryMs: 50, incompatibleRetryMs: 300 });
+  const older = await until(() => { const s = state(m, "older"); return s?.status === "incompatible" && s; }, 8000, "older incompatible");
+  const unknown = await until(() => { const s = state(m, "unknown"); return s?.status === "incompatible" && s; }, 8000, "unknown incompatible");
+  assert.match(older.reason!, /protocol 0 < 1; update gentle-shell-tui-cc on older/);
+  assert.match(unknown.reason!, /protocol x vs 1; update gentle-shell-tui-cc on unknown or here/);
+  // Wait longer than maxRetryMs (50ms) but shorter than incompatibleRetryMs (300ms): still 1 start.
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(readFileSync(log, "utf8").split("\n").filter(Boolean).length, 1);
+  // Wait past incompatibleRetryMs (300ms): retries once.
+  await until(() => readFileSync(log, "utf8").split("\n").filter(Boolean).length >= 2, 2000, "incompatible retry");
 });
 
 test("an entry that is this very machine is dropped", async () => {
@@ -291,7 +311,11 @@ test("a request over the line limit is not written", async () => {
   const m = start([{ name: "a", command: fake(`${sends([session("s")])} process.stdin.resume();`) }]);
   const s = (await online(m, "a")).sessions[0]!;
   const got = await m.send(s, { kind: "send_prompt", text: "x".repeat(70_000) }, { timeoutMs: 500 });
-  assert.equal(got.status === "rejected" && got.code, "too_large");
+  assert.deepEqual(got, {
+    status: "rejected",
+    code: "too_large",
+    message: "This message with its images or text is too large to send to a. Nothing was sent.",
+  });
 });
 
 test("receivedRead preserves valid remote herdr paneId and pid while dropping invalid ones", () => {
@@ -333,4 +357,222 @@ test("a helper that tells its system is heard, and one that tells none or an unk
 test("the real helper tells this system", async () => {
   const m = start([{ name: "a", command: helperCommand(machineDirs()) }]);
   assert.equal((await online(m, "a", 0)).platform, process.platform);
+});
+
+test("remote folders drops altered, relative, overlong, or malformed paths and keeps good ones", async () => {
+  const longPath = "/work/" + "a".repeat(5000);
+  const code = `
+    const readline = require("node:readline");
+    const say = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    say({ type: "hello", version: 1, hostname: "remote-a", platform: "linux", stages: true, images: true, startSession: true, now: Date.now() });
+    say({ type: "sessions", now: Date.now(), sessions: [], skipped: [] });
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.request?.kind === "folders") {
+        say({
+          type: "outcome",
+          id: msg.id,
+          outcome: {
+            status: "accepted",
+            data: {
+              repos: [
+                null,
+                { path: 123 },
+                { path: "/work/a\\npp", name: "nl", label: "nl" },
+                { path: "/work/\\x1b[31mevil", name: "esc", label: "esc" },
+                { path: ${JSON.stringify(longPath)}, name: "long", label: "long" },
+                { path: "relative/path", name: "rel", label: "rel" },
+                { path: "/work/good", name: "good\\x1b[2J", label: "good\\nline" },
+              ],
+              incomplete: false,
+              completions: [
+                "/work/a\\npp/",
+                "\\x1b[31m/tmp/a/",
+                ${JSON.stringify(longPath)},
+                42,
+                "/work/good/",
+              ],
+              truncated: false,
+            },
+          },
+        });
+      }
+    });
+  `;
+  const m = start([{ name: "laptop", command: fake(code) }]);
+  await online(m, "laptop", 0);
+  const res = await m.folders("laptop", "");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.incomplete, true);
+    assert.equal(res.truncated, true);
+    assert.deepEqual(res.repos, [{ path: "/work/good", name: "good", label: "goodline" }]);
+    assert.deepEqual(res.completions, ["/work/good/"]);
+  }
+});
+
+test("remote folders with more than 64 repos or completions stays bounded and marks incomplete/truncated", async () => {
+  const code = `
+    const readline = require("node:readline");
+    const say = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    say({ type: "hello", version: 1, hostname: "remote-k", platform: "linux", stages: true, images: true, startSession: true, now: Date.now() });
+    say({ type: "sessions", now: Date.now(), sessions: [], skipped: [] });
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.request?.kind === "folders") {
+        const repos = Array.from({ length: 80 }, (_, i) => ({ path: "/r/" + i, name: "r" + i, label: "r" + i }));
+        const completions = Array.from({ length: 80 }, (_, i) => "/c/" + i + "/");
+        say({ type: "outcome", id: msg.id, outcome: { status: "accepted", data: { repos, incomplete: false, completions, truncated: false } } });
+      }
+    });
+  `;
+  const m = start([{ name: "laptop", command: fake(code) }]);
+  await online(m, "laptop", 0);
+  const res = await m.folders("laptop", "");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.repos.length, 64);
+    assert.equal(res.incomplete, true);
+    assert.equal(res.completions.length, 64);
+    assert.equal(res.truncated, true);
+  }
+});
+
+test("remote startSession validates tabId and paneId and treats invalid ids as unknown", async () => {
+  const code = `
+    const readline = require("node:readline");
+    const say = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    say({ type: "hello", version: 1, hostname: "remote-h", platform: "linux", stages: true, images: true, startSession: true, now: Date.now() });
+    say({ type: "sessions", now: Date.now(), sessions: [], skipped: [] });
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.request?.kind === "start_session") {
+        say({
+          type: "outcome",
+          id: msg.id,
+          outcome: {
+            status: "accepted",
+            data: { tabId: "\\x1b[31mevil", paneId: "-option" },
+          },
+        });
+      }
+    });
+  `;
+  const m = start([{ name: "laptop", command: fake(code) }]);
+  await online(m, "laptop", 0);
+  const res = await m.startSession("laptop", "/work/app", "hi");
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.unknown, true);
+  }
+});
+
+test("isCleanFolderPath accepts exactly MAX_REMOTE_PATH and refuses longer", () => {
+  const exact = "/" + "a".repeat(MAX_REMOTE_PATH - 1);
+  const over = "/" + "a".repeat(MAX_REMOTE_PATH);
+  assert.equal(exact.length, MAX_REMOTE_PATH);
+  assert.equal(over.length, MAX_REMOTE_PATH + 1);
+  assert.equal(isCleanFolderPath(exact, true), true);
+  assert.equal(isCleanFolderPath(over, true), false);
+});
+
+test("remote folders marks incomplete when only a completion is bad", async () => {
+  const code = `
+    const readline = require("node:readline");
+    const say = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    say({ type: "hello", version: 1, hostname: "remote-m3e", platform: "linux", stages: true, images: true, startSession: true, now: Date.now() });
+    say({ type: "sessions", now: Date.now(), sessions: [], skipped: [] });
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.request?.kind === "folders") {
+        say({
+          type: "outcome",
+          id: msg.id,
+          outcome: {
+            status: "accepted",
+            data: {
+              repos: [{ path: "/work/good", name: "good", label: "good" }],
+              incomplete: false,
+              completions: ["/work/bad\\npath/", "/work/good/"],
+              truncated: false,
+            },
+          },
+        });
+      }
+    });
+  `;
+  const m = start([{ name: "laptop", command: fake(code) }]);
+  await online(m, "laptop", 0);
+  const res = await m.folders("laptop", "");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.incomplete, true);
+    assert.equal(res.truncated, true);
+    assert.deepEqual(res.completions, ["/work/good/"]);
+  }
+});
+
+test("remote startSession returns ok false unknown true for invalid tabId with no paneId", async () => {
+  const code = `
+    const readline = require("node:readline");
+    const say = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    say({ type: "hello", version: 1, hostname: "remote-m4a", platform: "linux", stages: true, images: true, startSession: true, now: Date.now() });
+    say({ type: "sessions", now: Date.now(), sessions: [], skipped: [] });
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.request?.kind === "start_session") {
+        say({
+          type: "outcome",
+          id: msg.id,
+          outcome: {
+            status: "accepted",
+            data: { tabId: "-bad" },
+          },
+        });
+      }
+    });
+  `;
+  const m = start([{ name: "laptop", command: fake(code) }]);
+  await online(m, "laptop", 0);
+  const res = await m.startSession("laptop", "/work/app", "hi");
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.unknown, true);
+  }
+});
+
+test("remote folders drops a relative completion and marks truncated and incomplete true", async () => {
+  const code = `
+    const readline = require("node:readline");
+    const say = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    say({ type: "hello", version: 1, hostname: "remote-n9b", platform: "linux", stages: true, images: true, startSession: true, now: Date.now() });
+    say({ type: "sessions", now: Date.now(), sessions: [], skipped: [] });
+    readline.createInterface({ input: process.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.request?.kind === "folders") {
+        say({
+          type: "outcome",
+          id: msg.id,
+          outcome: {
+            status: "accepted",
+            data: {
+              repos: [{ path: "/work/good", name: "good", label: "good" }],
+              incomplete: false,
+              completions: ["relative/dir/", "/work/good/"],
+              truncated: false,
+            },
+          },
+        });
+      }
+    });
+  `;
+  const m = start([{ name: "laptop", command: fake(code) }]);
+  await online(m, "laptop", 0);
+  const res = await m.folders("laptop", "");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.deepEqual(res.completions, ["/work/good/"]);
+    assert.equal(res.truncated, true);
+    assert.equal(res.incomplete, true);
+  }
 });

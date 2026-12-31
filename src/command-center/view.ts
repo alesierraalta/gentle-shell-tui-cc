@@ -4,17 +4,20 @@ import { existsSync } from "node:fs";
 import { type Component, CURSOR_MARKER, decodePrintableKey, type Focusable, Input, type Keybinding, type KeybindingsManager, matchesKey, renderFakeCursor, sliceByColumn, stripTerminalSequences, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
 import { Dictation, UNAVAILABLE } from "./dictation.ts";
-import { basename, resolve } from "node:path";
+import { checkFolder, completeFolders } from "./folder-picker.ts";
+import { listPlaces, placeName, realPathOf, type Place } from "./places.ts";
+import { basename, isAbsolute, resolve } from "node:path";
 import type { DraftsStore } from "../drafts/store.ts";
 import { attachedFile, withFiles, withoutBlock, type AttachedFile } from "../attach/files.ts";
 import { LIMITS, needsStaging, stage, type Staged, type StagedImage, stageImage } from "../attach/stage.ts";
 import type { Herdr } from "../herdr/index.ts";
-import { closeWords, CUT_WORDS, type Cut, cutsOf, type FileOf, folderOf, hold, IMAGE_LOST, keepDrafts, Launches, lostPanes, proven, sessionAt, STARTED_UNKNOWN, waiting } from "./launches.ts";
+import { closeWords, CUT_WORDS, type Cut, cutsOf, type Destination, destinationOf, draftDestination, draftTarget, type FileOf, folderOf, formatDestination, formatNewBound, hold, IMAGE_LOST, keepDrafts, Launches, localBaseOf, lostPanes, parseNewBound, proven, REMOTE_NEW_PREFIX, remoteMachineOf, sameDestination, sessionAt, STARTED_UNKNOWN, waiting } from "./launches.ts";
 import type { ImageRef } from "../protocol/actions.ts";
 import type { ActionOutcome, ActionRequest, ActionTarget, ExchangeView, QuestionPart, QuestionView, ReadResult, SessionView } from "../protocol/index.ts";
 import { sessionKey } from "../protocol/sessions.ts";
 import { Arrivals } from "./motion.ts";
-import type { MachineView } from "../remote/machines.ts";
+import { randomUUID } from "node:crypto";
+import type { MachineView, RemoteFolders, RemoteRepo, RemoteStartResult } from "../remote/machines.ts";
 import { agentPanel, awayOf, type Button, canAnswer, helpLines, needsLines, type Panel, sessionPanel, totalsLine, type Opening, standingOf, cutTo, placeOf, taskOf } from "./detail.ts";
 import { askedOf, delivered, isParty, found, foundAgent, foundItself, isExchange, needsYou, nameOf, nextWaiting, ordered, outcomeWords, partiesOf, type PutOff, type Places, queueOf, asWritten, feedStamp, subagentNames, titleOf, trafficOf, UNTOLD, waitOf, noteFinished, type Finished } from "./fleet.ts";
 import { type End, endOf, GROWS, linkMessages, repliesOf, LINGERS, TRAVEL } from "./links.ts";
@@ -26,6 +29,7 @@ import type { ClipboardResult } from "../attach/clipboard.ts";
 import { droppedPaths } from "../attach/files.ts";
 import { type Image, type ImageMime, imageToken, openNamedImage, sizeLabel, totalRefusal } from "../attach/images.ts";
 import { bgAnsi, fit, letterText, onBg, oneLine, type Paint, SURFACE, typed, wrap, ROLE } from "./text.ts";
+import { isWelcomeBare, renderWelcomeIdeas, takeWelcomeIdea, WELCOME_CONNECT_WAIT_MS, WELCOME_PLACEHOLDER, WELCOME_QUESTION, welcomePlaceLabel } from "./welcome.ts";
 
 const MIN_COLS = 40;
 const MIN_ROWS = 12;
@@ -35,6 +39,8 @@ const ATTACH = "Attach";
 const DICTATE = "Voice dictation";
 const DICTATING = { starting: "Starting microphone…", recording: "Listening… · Stop and transcribe", transcribing: "Transcribing…" } as const;
 const PATH_ASK = "Path of the file to attach: ";
+const ANOTHER_FOLDER = "Another folder…";
+const FOLDER_ASK = "Folder: ";
 const MENU_TASK_MOST = 40;
 const LINE_MOST = 400;
 /** Fewer rows of map under a chosen session's panel would not show a card. */
@@ -80,6 +86,10 @@ export interface CommandCenterOptions {
   peek?: () => SessionView[];
   /** `machines`: every configured machine, this one first. */
   read: () => ReadResult & { machines?: MachineView[] };
+  /** Lists known repos and folder completions on a remote machine. */
+  remoteFolders?: (machine: string, prefix?: string, options?: { signal?: AbortSignal }) => Promise<RemoteFolders>;
+  /** Starts a new session in `cwd` on a remote machine with optional `text`. Never retries. */
+  startRemoteSession?: (machine: string, cwd: string, text: string | null, options?: { requestId?: string; signal?: AbortSignal }) => Promise<RemoteStartResult>;
   /** What is wrong with the machines file. */
   warnings?: string[];
   watch: (onChange: () => void) => () => void;
@@ -131,7 +141,7 @@ export interface Composer {
 /** What the text was written as, for whom: an answer is never taken for another question's. */
 /** `held`: it has been sent or kept by an older version, so it goes elsewhere only by its button. */
 export interface Bound { to: string | null; as: string; held?: boolean }
-export interface Drafts { rules?: number; bound: Bound | null; field: MessageBox; to: Recipient | null; composers: Map<string, Composer>; later: PutOff; finished: Finished; store?: DraftsStore; problem?: string; onProblem?: () => void; launches?: Launches; voice?: Dictation; voiceSaid?: string }
+export interface Drafts { rules?: number; bound: Bound | null; field: MessageBox; to: Recipient | null; destination?: Destination | null; composers: Map<string, Composer>; later: PutOff; finished: Finished; store?: DraftsStore; problem?: string; onProblem?: () => void; launches?: Launches; voice?: Dictation; voiceSaid?: string }
 export const newDrafts = (): Drafts => ({ rules: RULES, bound: null, field: new MessageBox(), to: null, composers: new Map(), later: new Map(), finished: new Map() });
 /** Raised when what an earlier version kept can no longer be taken at its word. */
 const RULES = 1;
@@ -161,14 +171,29 @@ export function carriedOver(kept: Partial<Drafts> | undefined, machine: string):
     }
     drafts.rules = RULES;
   }
-  const { folder } = drafts as { folder?: string | null };
-  if (folder && !drafts.to && !drafts.field.empty()) drafts.bound = { to: null, as: `new ${folder}` };
+  const { folder, machine: oldMachine } = drafts as { folder?: string | null; machine?: string | null };
+  if (!drafts.to) {
+    const derived = draftDestination(drafts.bound, oldMachine, folder);
+    if (derived && !drafts.destination) drafts.destination = derived;
+    if (folder && !drafts.field.empty()) {
+      const parsed = parseNewBound(drafts.bound?.as);
+      const target = derived ?? { machine: oldMachine ?? null, folder };
+      if (!parsed) drafts.bound = { ...drafts.bound, to: null, as: formatNewBound(target.folder, target.machine) };
+    }
+  }
   // One kept draft and nothing written since: it is the text, for whom it was written.
   const [only, ...more] = [...drafts.composers];
   if (drafts.field.empty() && only && !more.length && !only[1].pane && !only[1].sending && !only[1].maybe) {
     drafts.field = new MessageBox(only[1].input.getValue(), only[1].images, only[1].files);
     drafts.to = recipientOf(only[1], machine);
-    drafts.bound = boundOf(only[1], machine);
+    const derived = boundOf(only[1], machine);
+    if (!drafts.to) {
+      const target = draftTarget(derived, only[1].machine && only[1].machine !== machine ? only[1].machine : null);
+      drafts.bound = target.bound;
+      if (target.destination) drafts.destination = target.destination;
+    } else {
+      drafts.bound = derived;
+    }
     drafts.composers.delete(only[0]);
   }
   return drafts;
@@ -178,7 +203,7 @@ export function carriedOver(kept: Partial<Drafts> | undefined, machine: string):
 const boundOf = (c: Composer, machine: string): Bound | null => {
   // An earlier version let a new session's folder be chosen, and kept it apart from what the text was written for.
   const { folder } = c as { folder?: string };
-  if (c.kind === "new" && folder) return { to: null, as: `new ${folder}` };
+  if (c.kind === "new" && folder) return { to: null, as: formatNewBound(folder, c.machine) };
   if (c.bound !== undefined) return c.bound;
   const to = recipientOf(c, machine)?.key ?? null;
   const { question } = c as { question?: QuestionView | null };
@@ -308,12 +333,18 @@ export class CommandCenter implements Component, Focusable {
   private readonly stopping = new Set<string>();
   private keyed = false;
   private attaching: Input | null = null;
+  private pickingFolder: { input: Input; error: string | null; matches: string[]; matchIndex: number; truncated: boolean; machine?: string; loading?: boolean; repos?: RemoteRepo[]; seq?: number } | null = null;
   private readonly later: PutOff;
   private readonly finished: Finished;
   private allFinished = false;
   private allFailed = false;
   /** The open list of recipients: the highlighted entry. */
-  private target: { id: string } | null = null;
+  private placesCache: { key: string; list: Place[] } | null = null;
+  private herdrFolders: string[] = [];
+  private pendingHerdrFolders: string[] | null = null;
+  private herdrFoldersLoading = false;
+  private target: { id: string; placesOnly?: boolean } | null = null;
+  private shownTargets: Set<string> | null = null;
   /** The session last put off, while it can be taken back. */
   private putOff: string | null = null;
   private query = "";
@@ -404,6 +435,7 @@ export class CommandCenter implements Component, Focusable {
     this.arrivals.observe(this.sessions, this.opened);
     noteFinished(this.finished, this.sessions, this.current, (name) => this.listed(name));
     this.seen = new Set(this.exchanges().map((m) => messageKey(m)));
+    this.refreshHerdrFolders();
     if (options.warnings?.length) this.say(options.warnings.join("\n"), ROLE.attention);
     const chosen = this.drafts.to && this.layout().spots.find((spot) => spot.key === spotKey(this.drafts.to!.key));
     const first = chosen || this.layout().spots.find((spot) => spot.session) || this.layout().spots[0];
@@ -973,6 +1005,7 @@ export class CommandCenter implements Component, Focusable {
     if (this.confirmation) this.confirmKey(this.confirmation, key, is);
     else if (this.finder) this.findKey(this.finder, data, is);
     else if (this.attaching) this.pathKeys(this.attaching, data, is);
+    else if (this.pickingFolder) this.folderKeys(data, is);
     else if (this.picker) this.pickKey(this.picker, key, is);
     else if (this.target) this.targetKeys(is);
     else if (is("tui.select.cancel")) { if (this.back()) { this.o.close(); return; } }
@@ -1137,10 +1170,11 @@ export class CommandCenter implements Component, Focusable {
     this.reading++;
     const field = this.drafts.field;
     const to = this.drafts.to?.key ?? null;
+    const dest = this.drafts.to ? null : this.destination();
     void reading.then((read) => {
       this.reading--;
       if (this.disposed) return;
-      if (this.drafts.field !== field || (this.drafts.to?.key ?? null) !== to) this.say("The image was not added: you went on to another message.", ROLE.attention);
+      if (this.drafts.field !== field || (this.drafts.to?.key ?? null) !== to || (dest !== null && !sameDestination(this.destination(), dest))) this.say("The image was not added: you went on to another message.", ROLE.attention);
       else done(read);
       if (field.empty()) this.drafts.bound = null;
       else this.drafts.bound ??= this.binding();
@@ -1196,7 +1230,7 @@ export class CommandCenter implements Component, Focusable {
     const typed = input.getValue().trim();
     if (!typed) return;
     const found = droppedPaths(typed)?.map((p) => p.path);
-    this.attachPaths(found ?? [resolve(this.o.cwd, typed.replace(/^(['"])(.*)\1$/, "$2"))]);
+    this.attachPaths(found ?? [resolve(this.localBase(), typed.replace(/^(['"])(.*)\1$/, "$2"))]);
   }
 
   /** Images go as images and any other file by its path, as GPUI's `load_path`. */
@@ -1284,7 +1318,8 @@ export class CommandCenter implements Component, Focusable {
     if (this.drafts.field.empty()) { this.drafts.bound = null; return; }
     const bound = (this.drafts.bound ??= this.binding());
     const now = this.meaning();
-    const free = !bound.held && !this.drafts.voice?.wrote() && (bound.as.startsWith("message") || bound.as.startsWith("agent ") || bound.as === `new ${this.o.cwd}`);
+    const dest = this.destination();
+    const free = !bound.held && !this.drafts.voice?.wrote() && (bound.as.startsWith("message") || bound.as.startsWith("agent ") || bound.as === formatNewBound(dest.folder, dest.machine));
     if (picked) {
       // The press that chose is not also the one that sends.
       this.refusedAt = Date.now();
@@ -1313,10 +1348,17 @@ export class CommandCenter implements Component, Focusable {
     const elsewhere = bound.to !== here || bound.as.startsWith("agent ") || now.startsWith("agent ");
     const was = !bound.to ? "a new session" : `${bound.as.startsWith("agent ") ? "a subagent of " : ""}${this.nameIn(bound.to)}`;
     const there = !to ? "a new session" : to.agent ? `“${to.agent.name}”` : this.nameIn(to.key);
-    const text = elsewhere
+    const wasNew = parseNewBound(bound.as);
+    const unknownRemote = !wasNew && bound.as.startsWith(REMOTE_NEW_PREFIX) ? bound.as.slice(REMOTE_NEW_PREFIX.length) : null;
+    const nowNew = parseNewBound(now);
+    const text = unknownRemote
+      ? `This was written for a new session on ${oneLine(unknownRemote)}, and no folder is known for it. Choose a place before sending.`
+      : elsewhere
       ? `This was written for ${was}, not for ${there}.`
-      : bound.as.startsWith("new ")
-      ? `This was written for a new session in ${oneLine(basename(bound.as.slice(4)))}; here it would start in ${this.folderName()}.`
+      : wasNew && nowNew
+      ? `This was written for a new session ${formatDestination(wasNew)}; here it would start ${formatDestination(nowNew)}.`
+      : wasNew
+      ? `This was written for a new session ${formatDestination(wasNew)}; here it would start in ${this.folderName()}.`
       : bound.as === UNTRUSTED
       ? "An older version kept this as an answer, maybe to another question."
       : !bound.as.startsWith("answer ")
@@ -1327,6 +1369,10 @@ export class CommandCenter implements Component, Focusable {
     const label = now === "held" ? "See what it asks now" : elsewhere
       ? !to ? "Start a new session with it" : now.startsWith("answer ") ? `Answer ${there} with it` : `Send it to ${there}`
       : now.startsWith("message") ? "Send it as a message" : now.startsWith("answer ") ? "See what it asks now" : "Continue";
+    if (unknownRemote) {
+      this.say(`${text} Nothing was sent; your text is still here.`, ROLE.attention);
+      return true;
+    }
     this.say(`${text} Nothing was sent; your text is still here.`, ROLE.attention, {
       label,
       id: "rebind-target",
@@ -1352,8 +1398,8 @@ export class CommandCenter implements Component, Focusable {
   /** What Enter would do with the text now. */
   private meaning(): string {
     const { to } = this.drafts;
-    // The folder is part of what a new session's text was written for.
-    if (!to) return `new ${this.o.cwd}`;
+    // The folder (and remote machine, if any) is part of what a new session's text was written for.
+    if (!to) { const d = this.destination(); return formatNewBound(d.folder, d.machine); }
     const session = this.chosen();
     if (!session) return "gone";
     if (to.agent) return `agent ${to.agent.id}`;
@@ -1576,10 +1622,281 @@ export class CommandCenter implements Component, Focusable {
     } else this.keepSelection(undefined);
   }
 
-  /** A new session, and everyone who can be written to. */
-  private targets(): Array<{ id: string; on: string; label: string; run: () => void }> {
-    const start = { id: "new-session", on: "", label: `New session in ${this.folderName()}`, run: () => this.choose(null, true) };
-    return [start, ...this.sessions.flatMap((s) => {
+  /** Known local places where a new session can start, cached until sessions, Herdr folders, or chosen folder change. */
+  private knownPlaces(): Place[] {
+    const dest = this.destination();
+    const chosen = dest.machine ? null : (this.drafts.destination ? dest.folder : null);
+    const localCwds = this.sessions.filter((s) => !s.machine || s.machine === this.o.machine).map((s) => s.project.cwd);
+    const key = [this.o.cwd, chosen ?? "", this.o.machine, ...localCwds, "\x01", ...this.herdrFolders].join("\0");
+    if (this.placesCache?.key === key) return this.placesCache.list;
+    const list = listPlaces(this.o.cwd, this.sessions, this.o.machine, realPathOf, chosen, this.herdrFolders);
+    this.placesCache = { key, list };
+    return list;
+  }
+
+  /** Fetches this machine's Herdr workspace folders asynchronously. Deferred if the menu is open so rows never move under the pointer. */
+  private refreshHerdrFolders(): void {
+    const fetch = this.o.herdr?.workspaceFolders;
+    if (!fetch || this.herdrFoldersLoading) return;
+    this.herdrFoldersLoading = true;
+    void fetch().then((folders) => {
+      this.herdrFoldersLoading = false;
+      if (this.disposed) return;
+      if (this.target) {
+        this.pendingHerdrFolders = folders;
+        return;
+      }
+      this.applyHerdrFolders(folders);
+    }, () => {
+      this.herdrFoldersLoading = false;
+    });
+  }
+
+  private applyHerdrFolders(folders: string[]): void {
+    const same = folders.length === this.herdrFolders.length && folders.every((f, i) => f === this.herdrFolders[i]);
+    if (same) return;
+    this.herdrFolders = folders;
+    this.placesCache = null;
+    this.changed();
+  }
+
+  private closeTargets(): void {
+    this.target = null;
+    if (this.pendingHerdrFolders !== null) {
+      const next = this.pendingHerdrFolders;
+      this.pendingHerdrFolders = null;
+      this.applyHerdrFolders(next);
+    }
+  }
+
+  /** The single destination value (machine + folder) for a new session. */
+  private destination(): Destination { return this.drafts.destination ?? { machine: null, folder: this.o.cwd }; }
+
+  /** The local folder relative paths start from (this machine's cwd when targeting another machine). */
+  private localBase(): string { return localBaseOf(this.destination(), this.o.cwd); }
+
+  /** One place that sets the destination on drafts. */
+  private setDestination(d: Destination): void { this.drafts.destination = d; }
+
+  /** The folder a new session starts in right now. */
+  private targetFolder(): string { return this.destination().folder; }
+
+  /** Remote machines that are online and support starting sessions. */
+  private remoteMachines(): MachineView[] {
+    return (this.data.machines ?? []).filter((m) => !m.local && m.status === "online" && m.startSession === true);
+  }
+
+  /** Remote machines that are online but whose helper is too old to start sessions. */
+  private oldRemoteMachines(): MachineView[] {
+    return (this.data.machines ?? []).filter((m) => !m.local && m.status === "online" && m.startSession !== true);
+  }
+
+  private freeUnknownRemote(folder: string, machine: string | null): void {
+    const bound = this.drafts.bound;
+    if (!bound || parseNewBound(bound.as) || !bound.as.startsWith(REMOTE_NEW_PREFIX)) return;
+    this.drafts.bound = { to: null, as: formatNewBound(folder, machine) };
+  }
+
+  /** Choose a local folder for a new session and bind the draft to it. */
+  private chooseFolder(path: string, picked: boolean): void {
+    this.setDestination({ machine: null, folder: path });
+    if (picked) this.freeUnknownRemote(path, null);
+    this.choose(null, picked);
+    keepDrafts(this.drafts, this.o.machine);
+  }
+
+  /** Choose a remote machine and folder for a new session and bind the draft to both. */
+  private chooseRemoteFolder(machine: string, path: string): void {
+    this.setDestination({ machine, folder: path });
+    this.freeUnknownRemote(path, machine);
+    this.choose(null, true);
+    keepDrafts(this.drafts, this.o.machine);
+  }
+
+  private openFolderPicker(): void {
+    this.pickingFolder = { input: new Input({ prompt: "" }), error: null, matches: [], matchIndex: 0, truncated: false };
+    this.attaching = null;
+    this.finder = null;
+    this.focus = "field";
+    this.updateFolderMatches();
+  }
+
+  private openRemoteFolderPicker(machine: string): void {
+    this.pickingFolder = { input: new Input({ prompt: "" }), error: null, matches: [], matchIndex: 0, truncated: false, machine, loading: true, repos: [], seq: 0 };
+    this.attaching = null;
+    this.finder = null;
+    this.focus = "field";
+    this.fetchRemoteFolders(machine, "");
+  }
+
+  private fetchRemoteFolders(machine: string, prefix: string): void {
+    const picker = this.pickingFolder;
+    if (!picker || picker.machine !== machine) return;
+    const seq = (picker.seq ?? 0) + 1;
+    picker.seq = seq;
+    picker.loading = true;
+    const fetch = this.o.remoteFolders;
+    if (!fetch) {
+      picker.loading = false;
+      picker.error = "That machine cannot list folders right now.";
+      return;
+    }
+    let call: ReturnType<typeof fetch>;
+    try {
+      call = fetch(machine, prefix, { signal: this.closing.signal });
+    } catch {
+      picker.loading = false;
+      picker.error = `Could not read folders on ${machine}.`;
+      this.changed();
+      return;
+    }
+    void Promise.resolve(call).then((res) => {
+      if (this.disposed) return;
+      const now = this.pickingFolder;
+      if (!now || now.machine !== machine || now.seq !== seq) return;
+      now.loading = false;
+      if (res && typeof res === "object" && res.ok) {
+        const repos = Array.isArray(res.repos)
+          ? res.repos.filter((r) => r && typeof r === "object" && typeof r.path === "string" && typeof r.name === "string" && typeof r.label === "string")
+          : [];
+        const completions = Array.isArray(res.completions)
+          ? res.completions.filter((c): c is string => typeof c === "string")
+          : [];
+        now.repos = repos;
+        const repoPaths = prefix.trim() === "" ? repos.map((r) => r.path) : [];
+        const combined = [...repoPaths, ...completions.filter((c) => !repoPaths.includes(c))];
+        now.matches = combined;
+        now.truncated = Boolean(res.truncated);
+        now.matchIndex = Math.min(now.matchIndex, Math.max(0, combined.length - 1));
+        now.error = null;
+      } else if (res && typeof res === "object") {
+        now.error = oneLine(typeof res.message === "string" ? res.message : "") || `Could not read folders on ${machine}.`;
+      } else {
+        now.error = `Could not read folders on ${machine}.`;
+      }
+      this.changed();
+    }).catch(() => {
+      if (this.disposed) return;
+      const now = this.pickingFolder;
+      if (!now || now.machine !== machine || now.seq !== seq) return;
+      now.loading = false;
+      now.error = `Could not read folders on ${machine}.`;
+      this.changed();
+    });
+  }
+
+  private updateFolderMatches(): void {
+    if (!this.pickingFolder) return;
+    if (this.pickingFolder.machine) {
+      this.fetchRemoteFolders(this.pickingFolder.machine, this.pickingFolder.input.getValue());
+      return;
+    }
+    const { matches, truncated } = completeFolders(this.pickingFolder.input.getValue(), this.localBase());
+    this.pickingFolder.matches = matches;
+    this.pickingFolder.truncated = truncated;
+    this.pickingFolder.matchIndex = Math.min(this.pickingFolder.matchIndex, Math.max(0, matches.length - 1));
+  }
+
+  private submitFolder(raw: string): void {
+    if (!this.pickingFolder) return;
+    if (this.pickingFolder.machine) {
+      const machine = this.pickingFolder.machine;
+      const picked = raw.trim() || this.pickingFolder.matches[this.pickingFolder.matchIndex] || "";
+      if (!picked) {
+        this.pickingFolder.error = "Type a folder path.";
+        return;
+      }
+      if (!isAbsolute(picked)) {
+        this.pickingFolder.error = "Type a full folder path (starting with /).";
+        return;
+      }
+      this.pickingFolder = null;
+      this.chooseRemoteFolder(machine, picked);
+      this.refusedAt = Date.now();
+      return;
+    }
+    const checked = checkFolder(raw, this.localBase());
+    if (!checked.ok) {
+      this.pickingFolder.error = checked.reason;
+      return;
+    }
+    this.pickingFolder = null;
+    this.chooseFolder(checked.path, true);
+    this.refusedAt = Date.now();
+  }
+
+  private folderKeys(data: string, is: Is): void {
+    const picker = this.pickingFolder!;
+    if (is("tui.select.cancel")) { this.pickingFolder = null; return; }
+    if (is("tui.select.confirm") || is("tui.input.submit")) {
+      this.submitFolder(picker.input.getValue());
+      return;
+    }
+    if (data === "\t" || matchesKey(data, "tab")) {
+      if (picker.machine) {
+        const next = picker.matches[picker.matchIndex];
+        if (next) {
+          picker.input.setValue(next);
+          picker.error = null;
+          this.updateFolderMatches();
+        }
+        return;
+      }
+      const completion = completeFolders(picker.input.getValue(), this.localBase());
+      const next = completion.common ?? completion.matches[picker.matchIndex];
+      if (next) {
+        picker.input.setValue(next);
+        picker.error = null;
+        this.updateFolderMatches();
+      }
+      return;
+    }
+    if (is("tui.select.up") && picker.matches.length > 0) {
+      picker.matchIndex = Math.max(0, picker.matchIndex - 1);
+      return;
+    }
+    if (is("tui.select.down") && picker.matches.length > 0) {
+      picker.matchIndex = Math.min(picker.matches.length - 1, picker.matchIndex + 1);
+      return;
+    }
+    picker.input.handleInput(data);
+    picker.error = null;
+    this.updateFolderMatches();
+  }
+
+  /** Known places for a new session, and (unless `placesOnly`) everyone who can be written to. */
+  private targets(placesOnly = false): Array<{ id: string; on: string; label: string; run: () => void; disabled?: boolean }> {
+    const starts = this.knownPlaces().map((place, i) => ({
+      id: i === 0 ? "new-session" : `new-session:${place.path}`,
+      on: `place:${place.path}`,
+      label: `New session in ${place.name}`,
+      run: () => this.chooseFolder(place.path, true),
+    }));
+    const dest = this.destination();
+    const remoteChosen = dest.machine
+      ? [{
+          id: `new-session-remote-chosen:${dest.machine}:${dest.folder}`,
+          on: `remote-place:${dest.machine}\0${dest.folder}`,
+          label: `New session ${formatDestination(dest)}`,
+          run: () => this.chooseRemoteFolder(dest.machine!, dest.folder),
+        }]
+      : [];
+    const remotes = this.remoteMachines().map((m) => ({
+      id: `new-session-remote:${m.name}`,
+      on: `remote:${m.name}`,
+      label: `New session on ${m.name}, in a folder you choose`,
+      run: () => this.openRemoteFolderPicker(m.name),
+    }));
+    const oldRemotes = this.oldRemoteMachines().map((m) => ({
+      id: `old-remote:${m.name}`,
+      on: `old-remote:${m.name}`,
+      label: `${m.name} needs the package updated to start sessions there`,
+      disabled: true,
+      run: () => {},
+    }));
+    const another = { id: "another-folder", on: "another", label: ANOTHER_FOLDER, run: () => this.openFolderPicker() };
+    if (placesOnly) return [...starts, ...remoteChosen, ...remotes, ...oldRemotes, another];
+    return [...starts, ...remoteChosen, ...remotes, ...oldRemotes, another, ...this.sessions.flatMap((s) => {
       const names = subagentNames(s);
       const id = sessionKey(s);
       return [{ id: targetId(id), on: spotKey(id), label: `${this.title(s)} · ${placeOf(s, this.o.machine)}`, run: () => { this.choose(this.recipient(s), true); } },
@@ -1591,37 +1908,45 @@ export class CommandCenter implements Component, Focusable {
     })];
   }
 
-  private openTargets(): void {
-    const all = this.targets();
-    const now = this.ring();
-    this.target = { id: (all.find((t) => t.on === now) ?? all[0])?.id ?? "" };
+  private openTargets(placesOnly = false): void {
+    this.refreshHerdrFolders();
+    const all = this.targets(placesOnly).filter((t) => !t.disabled);
+    const dest = this.destination();
+    const now = this.drafts.to
+      ? this.ring()
+      : dest.machine
+        ? `remote-place:${dest.machine}\0${dest.folder}`
+        : `place:${realPathOf(dest.folder)}`;
+    const match = all.find((t) => t.on === now || (t.on.startsWith("place:") && `place:${realPathOf(t.on.slice(6))}` === now));
+    this.target = { id: (match ?? all[0])?.id ?? "", ...(placesOnly ? { placesOnly: true } : {}) };
   }
 
   /** Nobody is chosen and the box has the keyboard: what is written starts a session. */
   private newSession(): void {
-    this.target = null;
     this.finder = null;
     this.focus = "field";
-    this.choose(null, true);
+    this.openTargets(true);
   }
 
   private pickTarget(id: string): void {
-    const picked = this.targets().find((t) => t.id === id);
-    this.target = null;
+    const picked = this.targets(this.target?.placesOnly).find((t) => t.id === id);
+    if (!picked || picked.disabled) return;
+    this.closeTargets();
     this.focus = "field";
-    picked?.run();
+    picked.run();
   }
 
   private targetKeys(is: Is): void {
     const list = this.target!;
-    const all = this.targets();
-    if (is("tui.select.cancel") || !all.length) { this.target = null; return; }
+    const all = this.targets(list.placesOnly).filter((t) => !t.disabled);
+    if (is("tui.select.cancel") || !all.length) { this.closeTargets(); return; }
     const row = all.findIndex((t) => t.id === list.id);
     // Gone since it was drawn: Enter must not choose someone else unseen.
     if (row < 0) list.id = all[0]!.id;
     else if (is("tui.select.up")) list.id = all[Math.max(0, row - 1)]!.id;
     else if (is("tui.select.down")) list.id = all[Math.min(all.length - 1, row + 1)]!.id;
     else if (is("tui.select.confirm")) {
+      if (this.shownTargets && !this.shownTargets.has(list.id)) return;
       this.pickTarget(list.id);
       // The press that chose from the list is not also the one that sends.
       this.refusedAt = Date.now();
@@ -1629,19 +1954,47 @@ export class CommandCenter implements Component, Focusable {
   }
 
   /** The list's rows, the highlighted one always among them. */
-  private targetLines(cols: number, hits: Hit[], top: number): string[] {
+  private targetLines(cols: number, hits: Hit[], top: number, maxLines?: number): string[] {
     const { theme } = this.o;
     const list = this.target!;
-    const all = this.targets();
-    if (!all.some((t) => t.id === list.id)) list.id = all[0]?.id ?? "";
-    const size = Math.min(all.length, Math.max(1, Math.floor(this.o.rows() / 3)));
+    this.shownTargets = new Set();
+    const all = this.targets(list.placesOnly);
+    const selectable = all.filter((t) => !t.disabled);
+    if (!selectable.some((t) => t.id === list.id)) list.id = selectable[0]?.id ?? "";
+    const dest = this.destination();
+    const chosen = this.drafts.to
+      ? this.ring()
+      : dest.machine
+        ? `remote-place:${dest.machine}\0${dest.folder}`
+        : `place:${realPathOf(dest.folder)}`;
+    const isChosen = (on: string) => on === chosen || (on.startsWith("place:") && `place:${realPathOf(on.slice(6))}` === chosen);
+    const cap = Math.floor(this.o.rows() / 3);
+    const available = maxLines !== undefined ? Math.max(0, Math.min(cap, maxLines - 1)) : Math.max(1, cap);
+    const size = Math.min(all.length, available);
     const row = all.findIndex((t) => t.id === list.id);
-    const first = Math.max(0, Math.min(row - Math.floor(size / 2), all.length - size));
-    return [theme.fg(ROLE.hint, "Who you are talking to"), ...all.slice(first, first + size).map((t, i) => {
-      hits.push({ x: 0, y: top + 1 + i, width: cols, id: `to:${t.id}`, run: () => this.pickTarget(t.id) });
+    const first = size > 0 ? Math.max(0, Math.min((row < 0 ? 0 : row) - Math.floor(size / 2), all.length - size)) : 0;
+    const lines = [theme.fg(ROLE.hint, list.placesOnly ? "Where to start the new session" : "Who you are talking to")];
+    for (const t of all.slice(first, first + size)) {
+      if (maxLines !== undefined && lines.length >= maxLines) break;
+      if (t.id === "another-folder" && lines.length > 1 && (maxLines === undefined || lines.length + 2 <= maxLines)) {
+        lines.push(theme.fg(ROLE.hint, "─".repeat(Math.min(cols, 24))));
+      }
+      if (t.disabled) {
+        for (const wrapped of wrap(t.label, Math.max(10, cols - 2))) {
+          if (maxLines !== undefined && lines.length >= maxLines) break;
+          lines.push(theme.fg(ROLE.hint, `  ${wrapped}`));
+        }
+        continue;
+      }
+      const y = top + lines.length;
+      this.shownTargets.add(t.id);
+      hits.push({ x: 0, y, width: cols, id: `to:${t.id}`, run: () => this.pickTarget(t.id) });
       const label = fit(t.label, cols - 2).trimEnd();
-      return t.id === list.id ? `${theme.fg(ROLE.chosen, "› ")}${theme.bold(label)}` : `  ${label}`;
-    })];
+      const on = isChosen(t.on);
+      const mark = on ? "✓ " : "  ";
+      lines.push(t.id === list.id ? `${theme.fg(ROLE.chosen, on ? "✓ " : "› ")}${theme.bold(label)}` : `${on ? theme.fg(ROLE.chosen, mark) : mark}${label}`);
+    }
+    return lines;
   }
 
   private title(s: SessionView, width = NAME): string { return titleOf(s, this.sessions, width, this.o.machine); }
@@ -1669,23 +2022,33 @@ export class CommandCenter implements Component, Focusable {
     this.drafts.composers.delete(id);
     if (!this.drafts.field.empty()) this.keep(written, this.drafts.to, { sending: false, bound: this.drafts.bound, images: this.drafts.field.images, files: this.drafts.field.files });
     this.drafts.field.setText("");
+    if (c.kind === "new") {
+      const dest = destinationOf(c);
+      if (dest) this.setDestination(dest);
+    }
     this.choose(recipientOf(c, this.o.machine));
     this.refusedAt = Date.now();
     this.drafts.field.setText(c.input.getValue(), c.images, c.files);
     const bound = boundOf(c, this.o.machine);
     const needsHeld = Boolean(c.maybe || c.returned || c.kind === "answer");
-    this.drafts.bound = bound
-      ? needsHeld ? { ...bound, held: true } : bound
-      : needsHeld ? { to: recipientOf(c, this.o.machine)?.key ?? null, as: c.kind === "answer" ? UNTRUSTED : c.kind === "new" ? "new" : "message", held: true }
-      : null;
+    if (c.kind === "new") {
+      const target = draftTarget(bound, c.machine && c.machine !== this.o.machine ? c.machine : null);
+      this.drafts.bound = target.bound && needsHeld ? { ...target.bound, held: true } : target.bound;
+    } else {
+      this.drafts.bound = bound
+        ? needsHeld ? { ...bound, held: true } : bound
+        : needsHeld ? { to: recipientOf(c, this.o.machine)?.key ?? null, as: c.kind === "answer" ? UNTRUSTED : "message", held: true }
+        : null;
+    }
     this.rebind(false);
     this.focus = "field";
   }
 
   private keep(text: string, to: Recipient | null, state: Partial<Composer>): [string, Composer] {
-    const [machine, sessionId] = to ? (JSON.parse(to.key) as [string, string]) : [this.o.machine, ""];
+    const dest = this.destination();
+    const [machine, sessionId] = to ? (JSON.parse(to.key) as [string, string]) : [dest.machine ?? this.o.machine, ""];
     const entry: Composer = {
-      kind: to ? "message" : "new", sessionId, ...(machine === this.o.machine ? {} : { machine }), name: to?.name ?? `a new session in ${this.folderName()}`,
+      kind: to ? "message" : "new", sessionId, ...(machine === this.o.machine ? {} : { machine }), name: to?.name ?? `a new session ${formatDestination(dest)}`,
       ...(to?.agent ? { agent: to.agent } : {}), input: { getValue: () => text }, sending: true, ...state,
     };
     const id = `text:${Date.now()}:${this.sentCount++}`;
@@ -1709,7 +2072,10 @@ export class CommandCenter implements Component, Focusable {
     entry.sending = false;
     const bound = entry.bound ?? boundOf(entry, this.o.machine);
     if (bound) entry.bound = { ...bound, held: true };
-    const same = (this.drafts.to?.key ?? null) === (recipientOf(entry, this.o.machine)?.key ?? null) && this.drafts.to?.agent?.id === entry.agent?.id;
+    const entryDest = entry.kind === "new" ? destinationOf(entry) : null;
+    const same = (this.drafts.to?.key ?? null) === (recipientOf(entry, this.o.machine)?.key ?? null)
+      && this.drafts.to?.agent?.id === entry.agent?.id
+      && (entry.kind !== "new" || !entryDest || sameDestination(this.destination(), entryDest));
     if (this.disposed || entry.maybe || !same || this.drafts.voice || !this.drafts.field.empty()) { entry.returned = true; return false; }
     this.drafts.composers.delete(id);
     this.drafts.field.setText(entry.input.getValue(), entry.images, entry.files);
@@ -2166,7 +2532,57 @@ export class CommandCenter implements Component, Focusable {
 
   // ---- A new session, and opening one ----
 
+  private startRemoteSession(machine: string, text: string): void {
+    const online = this.data.machines?.some((m) => m.name === machine && m.status === "online") ?? false;
+    if (!online) {
+      this.say(`${machine} is not connected right now. Your message is still here.`, ROLE.attention);
+      return;
+    }
+    if (this.drafts.field.files.length > 0) {
+      this.say("Attached files cannot be sent to another machine yet. Remove them to start the session. Your message is still here.", ROLE.attention);
+      return;
+    }
+    if (this.drafts.field.images.length > 0) {
+      this.say("Images cannot be sent when starting a session on another machine yet. Remove them to start the session. Your message is still here.", ROLE.attention);
+      return;
+    }
+    const start = this.o.startRemoteSession;
+    if (!start) {
+      this.say(`Starting a session on ${machine} is not available right now. Your message is still here.`, ROLE.attention);
+      return;
+    }
+    const folder = this.targetFolder();
+    const name = this.folderName(folder);
+    const entry = this.take(text, { machine });
+    this.say(`Starting a session on ${machine} in ${name} for your message…`, ROLE.secondary);
+    void start(machine, folder, text, { requestId: randomUUID(), signal: this.closing.signal }).then((started) => {
+      if (this.disposed) return;
+      entry[1].sending = false;
+      if (started.ok) {
+        if (started.paneId) {
+          Object.assign(entry[1], { pane: started.paneId, tab: started.tabId, machine });
+          proven(this.drafts, this.published, this.o.machine, this.o.sessionFile);
+          this.say(`Sent to a new session on ${machine} in ${name}`, ROLE.done);
+        } else {
+          Object.assign(entry[1], { maybe: true, failed: STARTED_UNKNOWN });
+          this.say(`${machine} didn't say which pane started; it may have started. Your message is kept below; look there before you send it again.`, ROLE.attention);
+        }
+      } else if (started.unknown) {
+        Object.assign(entry[1], { maybe: true, failed: STARTED_UNKNOWN });
+        this.say(`${machine} didn't say whether the session started; it may have started. Your message is kept below; look there before you send it again.`, ROLE.attention);
+      } else {
+        this.giveBack(entry, `A session couldn't start on ${machine} in ${name}. Your message is still here. ${oneLine(started.message)}`);
+      }
+      this.changed();
+    });
+  }
+
   private startSession(text: string): void {
+    const dest = this.destination();
+    if (dest.machine) {
+      this.startRemoteSession(dest.machine, text);
+      return;
+    }
     const { herdr } = this.o;
     if (!herdr) { this.say("This Pi doesn't run inside Herdr, so it can't start a session from here. Your message is still here.", ROLE.attention); return; }
     // The model is known only once the session is up, so images wait for it and the launch carries no message.
@@ -2175,8 +2591,8 @@ export class CommandCenter implements Component, Focusable {
     if (total) { this.say(total.words, ROLE.attention); return; }
     const { files } = this.drafts.field;
     if (this.boxOutdated()) return;
-    const folder = this.o.cwd;
-    const name = this.folderName();
+    const folder = this.targetFolder();
+    const name = this.folderName(folder);
     const later = images.length > 0;
     const entry = this.take(text, later ? { unsent: { until: 0 } } : {});
     this.say(later ? `Starting a session in ${name}. Your message and images are not sent yet: they go once it is up, while cc stays open.`
@@ -2203,12 +2619,12 @@ export class CommandCenter implements Component, Focusable {
         }
       } else if (later) {
         this.giveBack(entry, started.unknown ? "Herdr didn't say whether the session started. Your message and images were not sent and are still here."
-          : `A session couldn't start in this workspace's folder. Your message is still here. ${oneLine(started.why)}`);
+          : `A session couldn't start in ${name}. Your message is still here. ${oneLine(started.why)}`);
       } else {
         entry[1].maybe = started.unknown;
         this.bringBack(entry);
         this.say(started.unknown ? "Herdr didn't say whether the session started. Look there before you send it again: your message is still here."
-          : `A session couldn't start in this workspace's folder. Your message is still here. ${oneLine(started.why)}`, ROLE.attention);
+          : `A session couldn't start in ${name}. Your message is still here. ${oneLine(started.why)}`, ROLE.attention);
       }
       this.changed();
       keepDrafts(this.drafts, this.o.machine, true);
@@ -2218,9 +2634,11 @@ export class CommandCenter implements Component, Focusable {
   private giveBack(entry: [string, Composer], why: string): void {
     delete entry[1].unsent;
     delete entry[1].pane;
-    entry[1].failed = why;
+    const hadText = !this.drafts.field.empty();
+    const shown = hadText ? why.replace("Your message is still here.", "Your message is kept below.") : why;
+    entry[1].failed = shown;
     this.bringBack(entry);
-    this.say(why, ROLE.attention);
+    this.say(shown, ROLE.attention);
   }
 
   /**
@@ -2246,7 +2664,8 @@ export class CommandCenter implements Component, Focusable {
       if (session?.capabilities.sendMessage) { this.sendFirst(entry, session); changed = true; continue; }
       const gone = !session && await herdr.pane(pane) === "gone";
       if (!mine() || (!gone && Date.now() < c.unsent!.until)) continue;
-      const where = `The new session in ${oneLine(basename(folderOf(c) ?? "")) || "this folder"}`;
+      const dest = destinationOf(c);
+      const where = dest ? `The new session ${formatDestination(dest)}` : "The new session in this folder";
       this.giveBack(entry, gone ? `${where} ended before your message was sent. It is still here.`
         : session ? `${where} can't receive messages from here. Your message and images were not sent and are still here.`
         : `${where} didn't show up in ${PUBLISH_MS / 1000} seconds. Your message and images were not sent and are still here.`);
@@ -2561,14 +2980,37 @@ export class CommandCenter implements Component, Focusable {
     const { theme } = this.o;
     this.hits = [];
     this.mapArea = null;
-    // mod.rs `bare`: with nothing to look at, the question of the day and the box stand alone in the middle.
-    const bare = this.sessions.length === 0 && !this.drafts.to;
+    // mod.rs `bare` / welcome.rs: no target chosen, and at most the unused session cc runs in.
+    const bare = isWelcomeBare(this.sessions, this.drafts.to, this.o.currentSessionId, this.o.machine, this.waitingForMachines());
     const wide = bare ? Math.min(cols, TALK_MOST) : cols;
     const indent = Math.floor((cols - wide) / 2);
-    const heading = bare ? [theme.bold(fit("What are you going to do today?", wide).trimEnd())] : [];
-    const box = this.box(wide, rows);
+    const heading = bare ? [theme.bold(fit(WELCOME_QUESTION, wide).trimEnd())] : [];
+    const box = this.box(wide, rows, bare);
     if (heading.length) this.hits = this.hits.map((hit) => ({ ...hit, y: hit.y + heading.length }));
     let head = [...heading, ...box, ...this.line(wide, heading.length + box.length)];
+    const menuOpen = Boolean(this.confirmation || this.picker || this.target || this.finder);
+    if (bare && !menuOpen) {
+      const ideas = renderWelcomeIdeas({
+        cols: wide,
+        top: head.length,
+        framed: rows >= FRAMED_FROM,
+        edge: (line) => theme.fg(ROLE.edge, line),
+        hint: (line) => theme.fg(ROLE.hint, line),
+        onPick: (idea) => {
+          const next = takeWelcomeIdea(idea, this.drafts.field.getValue());
+          if (next !== this.drafts.field.getValue()) this.drafts.field.setText(next, this.drafts.field.images, this.drafts.field.files);
+          if (!this.tab) this.focus = "field";
+        },
+      });
+      if (head.length + ideas.lines.length <= rows) {
+        head = [...head, ...ideas.lines];
+        this.hits.push(...ideas.hits);
+        this.stops = ideas.hits.map((h) => h.id);
+      }
+    } else if (bare) {
+      this.stops = [];
+    }
+    if (!this.target) this.shownTargets = null;
     this.boxHeight = heading.length + box.length;
     // Gathered apart: their place is known once the body's height is.
     const under: Hit[] = [];
@@ -2583,9 +3025,10 @@ export class CommandCenter implements Component, Focusable {
     const hasControls = Boolean(this.confirmation || this.picker || this.target || this.finder);
     const rule = hasControls || notes.length ? [theme.fg(ROLE.edge, "─".repeat(cols))] : [];
     const above = [...(showing ? [latest.text] : []), ...notes, ...rule];
-    const foot = [...above, ...(hasControls ? this.controls(cols, under, above.length) : [])];
+    const room = Math.max(0, rows - head.length - above.length);
+    const foot = [...above, ...(hasControls ? this.controls(cols, under, above.length, room) : [])];
     this.bodyHeight = Math.max(1, rows - head.length - foot.length);
-    let body = this.body(cols, this.bodyHeight, head.length, seen);
+    let body = bare ? Array<string>(this.bodyHeight).fill("") : this.body(cols, this.bodyHeight, head.length, seen);
     if (bare) {
       const above = Math.floor(body.length / 2);
       this.hits = this.hits.map((hit) => ({ ...hit, x: hit.x + indent, y: hit.y + above, run: (x: number) => hit.run(x - indent) }));
@@ -2605,8 +3048,13 @@ export class CommandCenter implements Component, Focusable {
     return [...head, ...body, ...foot];
   }
 
-  /** Nothing to have a panel of: no session, and nobody chosen. */
-  private noPanel(): boolean { return !this.sessions.length && !this.drafts.to && this.view === "map"; }
+  /** Nothing to have a panel of: no session (or only the unused own session), and nobody chosen. */
+  private waitingForMachines(): boolean {
+    const connecting = this.data.machines?.some((m) => !m.local && m.status === "connecting") ?? false;
+    return connecting && Date.now() - this.opened < WELCOME_CONNECT_WAIT_MS;
+  }
+
+  private noPanel(): boolean { return isWelcomeBare(this.sessions, this.drafts.to, this.o.currentSessionId, this.o.machine, this.waitingForMachines()) && this.view === "map"; }
 
   /** Why a machine of another version shows nothing. */
   private versionLines(cols: number): string[] {
@@ -2617,16 +3065,19 @@ export class CommandCenter implements Component, Focusable {
   private pendingLines(cols: number, top: number): string[] {
     const { theme } = this.o;
     const rows: Array<{ text: string; action?: string; id?: string; commit?: boolean; run?: () => void }> = [];
-    for (const [id, c] of [...this.drafts.composers].filter(([, c]) => waiting(c) && !c.sending).slice(-LAUNCHED_MOST)) {
+    for (const [id, c] of [...this.drafts.composers].filter(([, c]) => (waiting(c) && !c.sending) || (c.kind === "new" && c.sending && !c.unsent)).slice(-LAUNCHED_MOST)) {
       const session = sessionAt(c, this.sessions, this.o.machine);
       const idle = session && session.state === "idle" && session.question === null && !session.inferred && !session.unreachable;
       const said = `“${oneLine(c.input.getValue())}”`;
-      const text = c.unsent ? `Starting a session in ${oneLine(basename(folderOf(c) ?? "")) || "this folder"}; not sent yet, keep cc open: ${said}`
-        : idle ? `“${titleOf(session, this.sessions, 32, this.o.machine)}” is up but hasn't shown your message: ${said}`
-        : `Starting a session in ${oneLine(basename(folderOf(c) ?? "")) || "this folder"}: ${said}`;
+      const dest = destinationOf(c);
+      const remote = dest?.machine ?? null;
+      const where = dest ? formatDestination(dest) : "in this folder";
+      const text = c.unsent ? `Starting a session ${where}; not sent yet, keep cc open: ${said}`
+        : idle ? `Waiting for “${titleOf(session, this.sessions, 32, this.o.machine)}” to show your message: ${said}`
+        : `Starting a session ${where}: ${said}`;
       const tab = c.tab;
       // Opening the session closes cc, which would hold what has not gone yet.
-      const run = session && !c.unsent ? () => this.openSession(session) : tab ? () => void this.o.herdr?.show(tab) : undefined;
+      const run = session && !c.unsent ? () => this.openSession(session) : !remote && tab ? () => void this.o.herdr?.show(tab) : undefined;
       rows.push({ text, ...(run ? { action: "Open it", id: `open:${id}`, run } : {}) });
     }
     const launches = [...this.launches.all.values()];
@@ -2657,7 +3108,10 @@ export class CommandCenter implements Component, Focusable {
   }
 
   /** The folder a new session starts in, by name. */
-  private folderName(): string { return oneLine(basename(this.o.cwd)) || "this folder"; }
+  private folderName(path = this.targetFolder()): string {
+    const target = realPathOf(path);
+    return this.knownPlaces().find((p) => realPathOf(p.path) === target)?.name ?? placeName(path);
+  }
 
   private gone(): string {
     const [machine] = JSON.parse(this.drafts.to!.key) as [string];
@@ -2665,25 +3119,46 @@ export class CommandCenter implements Component, Focusable {
   }
 
   /** The message box on top: the text, who it is for, and the button that sends it. */
-  private box(cols: number, rows: number): string[] {
+  private box(cols: number, rows: number, bare = false): string[] {
     const { theme } = this.o;
     const { field, to } = this.drafts;
     const framed = rows >= FRAMED_FROM;
     const width = framed ? cols - 4 : cols;
     const [left, top] = framed ? [2, 1] : [0, 0];
     const focused = this.hasFocus && this.focus === "field" && !this.finder;
-    field.focused = focused && !this.attaching;
+    field.focused = focused && !this.attaching && !this.pickingFolder;
     if (this.attaching) this.attaching.focused = focused;
+    if (this.pickingFolder) this.pickingFolder.input.focused = focused;
     const session = this.chosen();
     const meaning = this.meaning();
     const rows_ = this.imageRows(width, left, top);
     if (this.attaching) rows_.push(`${PATH_ASK}${this.attaching.render(Math.max(4, width - PATH_ASK.length))[0] ?? ""}`, theme.fg(ROLE.hint, fit("Enter attaches it · Esc cancels", width).trimEnd()));
+    if (this.pickingFolder) {
+      const picker = this.pickingFolder;
+      rows_.push(`${FOLDER_ASK}${picker.input.render(Math.max(4, width - FOLDER_ASK.length))[0] ?? ""}`);
+      if (picker.error) rows_.push(theme.fg(ROLE.failure, fit(picker.error, width).trimEnd()));
+      for (let i = 0; i < Math.min(picker.matches.length, 4); i++) {
+        const match = picker.matches[i]!;
+        const y = top + rows_.length;
+        this.hits.push({ x: left, y, width, id: `folder-match:${i}`, run: () => {
+          picker.input.setValue(match);
+          picker.error = null;
+          this.updateFolderMatches();
+        } });
+        const label = fit(match, width - 2).trimEnd();
+        rows_.push(i === picker.matchIndex ? `${theme.fg(ROLE.chosen, "› ")}${theme.bold(label)}` : `  ${label}`);
+      }
+      if (picker.truncated) rows_.push(theme.fg(ROLE.hint, "  more…"));
+      rows_.push(theme.fg(ROLE.hint, fit("Enter chooses · Tab completes · Esc cancels", width).trimEnd()));
+    }
     const under = top + rows_.length;
     let text: string[];
     if (field.getValue() === "") {
-      const hint = !to ? `New session in ${this.folderName()}: write its first message`
-        : to.agent ? `Tell “${to.name}” something about this subagent`
-          : meaning.startsWith("answer ") ? `Answer “${to.name}” in your own words` : `Write to “${to.name}”`;
+      const dest = this.destination();
+      const hint = bare && !to ? WELCOME_PLACEHOLDER
+        : !to ? (dest.machine ? `New session on ${oneLine(dest.machine)}, in ${this.folderName()}: write its first message` : `New session in ${this.folderName()}: write its first message`)
+          : to.agent ? `Tell “${to.name}” something about this subagent`
+            : meaning.startsWith("answer ") ? `Answer “${to.name}” in your own words` : `Write to “${to.name}”`;
       const shown = fit(hint, width - 2).trimEnd();
       text = [`❯ ${focused ? `${CURSOR_MARKER}${renderFakeCursor(shown[0]!)}${theme.fg(ROLE.hint, shown.slice(1))}` : theme.fg(ROLE.hint, shown)}`];
     } else {
@@ -2692,9 +3167,11 @@ export class CommandCenter implements Component, Focusable {
       text = written.map((line, i) => `${i ? "  " : "❯ "}${line}`);
       written.forEach((_, row) => { this.hits.push({ x: left + 2, y: under + row, width: width - 2, id: "cursor", run: (x) => { this.focus = "field"; this.finder = null; field.click(x - left - 2, row); } }); });
     }
+    if (bare && rows >= 20) text = [...text, "", ""];
     // The whole box takes a click; what is in it lies on this.
     const focus = () => { this.focus = "field"; this.finder = null; };
-    const name = !to ? `New session in ${this.folderName()}`
+    const dest = this.destination();
+    const name = !to ? (bare ? welcomePlaceLabel(this.folderName(), dest.machine ? oneLine(dest.machine) : undefined) : dest.machine ? `New session on ${oneLine(dest.machine)}, in ${this.folderName()}` : `New session in ${this.folderName()}`)
       : session ? `${this.label(session)}${to.agent ? ` · ${to.agent.name}` : ""}` : `${to.name} — ${this.gone()}`;
     // Never cut: the end of it can be what tells two sessions apart.
     const label = wrap(`${name} ⌄`, width);
@@ -2828,7 +3305,17 @@ export class CommandCenter implements Component, Focusable {
     this.setAside().slice(-3).forEach((entry) => {
       const [id, c] = entry;
       const action = c.maybe ? "Write it again" : "Put it back";
-      const name = fit(c.agent ? `${c.name} ↳ ${c.agent.name}` : c.name, 40).trimEnd();
+      const remote = c.machine && c.machine !== this.o.machine ? oneLine(c.machine) : "";
+      const rawName = c.agent ? `${c.name} ↳ ${c.agent.name}` : c.name;
+      const boundNew = parseNewBound(c.bound?.as);
+      const placed = remote
+        ? rawName.startsWith(`a new session on ${remote} in `) || (boundNew?.machine === remote && rawName.startsWith(`on ${remote} `))
+          ? rawName
+          : rawName.startsWith("a new session in ")
+            ? `a new session on ${remote} in ${rawName.slice("a new session in ".length)}`
+            : `${rawName} on ${remote}`
+        : rawName;
+      const name = fit(placed, 40).trimEnd();
       const carried = [...(c.images ?? []), ...(c.files ?? [])].map((a) => a.name).join(", ");
       const said = oneLine(c.input.getValue());
       const wrote = [said && `“${said}”`, carried].filter(Boolean).join(" · ");
@@ -3271,7 +3758,7 @@ export class CommandCenter implements Component, Focusable {
   }
 
   /** What stands under the rule: the confirmation, a list, the search, or the few keys that matter now. */
-  private controls(cols: number, hits: Hit[], top: number): string[] {
+  private controls(cols: number, hits: Hit[], top: number, room?: number): string[] {
     const { theme } = this.o;
     const bar = (hints: Hint[], row: number) => { this.hintHits(hints, hits, top + row, cols); return this.hints(hints); };
     if (this.confirmation) {
@@ -3288,7 +3775,7 @@ export class CommandCenter implements Component, Focusable {
       return [...list, bar([["up/down", "choose"], [enter, "use"], [esc, "close"]], list.length)];
     }
     if (this.target) {
-      const list = this.targetLines(cols, hits, top);
+      const list = this.targetLines(cols, hits, top, room !== undefined ? Math.max(0, room - 1) : undefined);
       return [...list, bar([["up/down", "choose"], [enter, "choose"], [esc, "close"]], list.length)];
     }
     if (this.finder) return [bar([[enter, "choose"], [this.keyName("tui.select.down"), "map"], [esc, "clear"]], 0)];

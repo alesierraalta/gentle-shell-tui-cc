@@ -193,7 +193,7 @@ test("minus on a card with the keyboard hides its subagents; in the field it is 
 test("choosing a hidden subagent shows it", () => {
   const h = open(fan(), { cols: 120 });
   h.click("▾");
-  h.hit("\x1bw", KEY.down, KEY.down, KEY.enter);
+  h.hit("\x1bw", KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
   assert.match(h.screen(), /▸◐ (Reviewer|Writer)/);
 });
 

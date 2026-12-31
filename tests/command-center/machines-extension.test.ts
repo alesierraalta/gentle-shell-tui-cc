@@ -61,7 +61,7 @@ function setup(config: string | object | null, before?: (agentDir: string) => vo
 
 test("with no machines file the screen is as before, and a bad one is told without taking anything away", async () => {
   const none = setup(null);
-  assert.match(none.screen(), /What are you going to do today\?/);
+  assert.match(none.screen(), /What do you want to get done\?/);
   assert.doesNotMatch(none.screen(), /pi-command-center\.json/);
   none.close();
   await none.opened;

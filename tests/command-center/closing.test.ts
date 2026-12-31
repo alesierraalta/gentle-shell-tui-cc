@@ -121,7 +121,7 @@ test("it starting to work during the wait keeps it open", async (t) => {
 test("only a session with a Herdr pane offers it, and never the one this Pi runs", async (t) => {
   const ui = await panel(t, [quiet({ herdr: null }), beta()]);
   assert.doesNotMatch(ui.screen(), /Close session/);
-  const own = open([quiet()], { cols: 150, rows: 50, current: "alpha" });
+  const own = open([quiet({ turns: 1 })], { cols: 150, rows: 50, current: "alpha" });
   own.screen();
   own.card("alpha-repo");
   assert.doesNotMatch(own.screen(), /Close session/);

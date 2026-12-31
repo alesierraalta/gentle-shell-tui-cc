@@ -14,9 +14,12 @@ test("opens with the field focused and nobody chosen: writing starts a new sessi
   ui.hit(KEY.enter, KEY.enter);
   assert.deepEqual(ui.started, [{ cwd: "/work/here", text: "fix the build" }]);
   assert.equal(ui.sent.length, 0);
-  assert.doesNotMatch(ui.screen(), /fix the build/);
+  assert.doesNotMatch(ui.screen(), /❯ fix the build/);
+  assert.match(ui.screen(), /Starting a session in here: “fix the build”/);
   await ui.finishStart({ ok: true, tabId: "w1:t9", paneId: "w1:p9" });
   assert.match(ui.screen(), /Sent to a new session in here/);
+  ui.update([session("alpha"), session("beta", { herdr: { paneId: "w1:p9" }, said: { text: "fix the build", at: null } })]);
+  assert.doesNotMatch(ui.screen(), /Starting a session in here: “fix the build”/);
   ui.click("Open session");
   assert.deepEqual(ui.asked, ["show w1:t9"]);
 });

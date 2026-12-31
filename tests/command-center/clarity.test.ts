@@ -160,12 +160,12 @@ test("where the chosen session takes no message, its name lists who does, and En
   const some = open([session("a", mute), session("b")]);
   some.press("\t", KEY.enter);
   some.click("a ⌄");
-  assert.match(some.screen(), /\n(› |  )b · b-repo/);
+  assert.match(some.screen(), /\n(› |✓ |  )b · b-repo/);
   assert.match(some.screen(), /up\/down choose/);
   const none = open([session("a", mute)]);
   none.press("\t", KEY.enter);
   none.click("a ⌄");
-  assert.match(none.screen(), /\n(› |  )a · a-repo/);
+  assert.match(none.screen(), /\n(› |✓ |  )a · a-repo/);
   none.press(KEY.esc);
   none.type("hi");
   none.press(KEY.enter);

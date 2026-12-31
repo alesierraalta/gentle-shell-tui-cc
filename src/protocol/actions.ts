@@ -125,13 +125,15 @@ function inboxProblem(inbox: string, outbox: string): string | undefined {
   return processGone(pid) ? "The session has ended" : undefined;
 }
 
+export const CLEAN_DATA_ARRAY_LIMIT = 64;
+
 export function cleanData(value: unknown, depth = 0): unknown {
   if (typeof value === "string") return sanitizeText(value, ACTION_LIMITS.text);
   if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
   if (depth >= 3) return undefined;
-  if (Array.isArray(value)) return value.slice(0, 64).map((v) => cleanData(v, depth + 1));
+  if (Array.isArray(value)) return value.slice(0, CLEAN_DATA_ARRAY_LIMIT).map((v) => cleanData(v, depth + 1));
   if (typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).slice(0, 64).map(([k, v]) => [sanitizeText(k, 64), cleanData(v, depth + 1)]));
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).slice(0, CLEAN_DATA_ARRAY_LIMIT).map(([k, v]) => [sanitizeText(k, 64), cleanData(v, depth + 1)]));
   }
   return undefined;
 }

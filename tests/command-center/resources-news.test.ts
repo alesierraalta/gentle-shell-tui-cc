@@ -129,7 +129,7 @@ test("C40 w lists who can be written to, and Enter opens the message of the one 
   h.press("\x1bw");
   const rows = h.screen().split("\n").filter((l) => /^(› |  )(api|web|mute|    ↳)/.test(l)).map((l) => l.trimEnd());
   assert.deepEqual(rows.map((l) => l.slice(2).split(" · ")[0]), ["api", "    ↳ Worker", "    ↳ Gone", "mute", "web"]);
-  h.press(KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+  h.press(KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
   assert.equal(h.sent.length, 0);
   h.type("hello");
   h.press(KEY.enter);
@@ -151,7 +151,7 @@ test("C40 the text stays when the recipient changes in the list, and changing it
 
 test("C40 the highlight stays on its entry when the list changes; a click picks and sends nothing", () => {
   const h = open(fleet(), { rows: 40 });
-  h.press("\x1bw", KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
+  h.press("\x1bw", KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
   const [api, web, mute] = fleet();
   h.update([{ ...api!, subagents: [...api!.subagents, subagent("s3", { name: "extra" })] }, web!, mute!]);
   assert.match(h.screen(), /^› web/m);

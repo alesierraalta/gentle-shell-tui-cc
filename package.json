@@ -1,6 +1,6 @@
 {
   "name": "gentle-shell-tui-cc",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Command Center and diagrams for Pi, in the terminal.",
   "author": "alesierraalta",
   "repository": {

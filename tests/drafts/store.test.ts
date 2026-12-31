@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DRAFTS_LIMITS, draftsDir, type DraftsProblem, openDrafts, type SavedDrafts, type SavedMessage } from "../../src/drafts/store.ts";
+import { DRAFTS_LIMITS, draftsDir, type DraftsProblem, openDrafts, parseNewBound, type SavedDrafts, type SavedMessage } from "../../src/drafts/store.ts";
 import { tempDir } from "../protocol/fixtures.ts";
 
 const CHILD = fileURLToPath(new URL("./child.ts", import.meta.url));
@@ -337,6 +337,26 @@ describe("adoption", () => {
     assert.deepEqual(store.problems, [{ kind: "too-large", path: older }]);
     assert.equal(files(agentDir).length, 2);
   });
+
+  it("preserves remote machine and folder when merging a second box draft", () => {
+    const agentDir = tempDir();
+    const older = leftBehind(agentDir, {
+      box: { text: "for laptop", to: null, bound: { to: null, as: "new-on laptop\0/remote/app" } },
+      messages: [],
+    });
+    utimesSync(older, new Date(0), new Date(-5000));
+    leftBehind(agentDir, {
+      box: { text: "newer draft", to: null, bound: { to: null, as: "new /local/one" } },
+      messages: [],
+    });
+    const store = open(agentDir);
+    assert.equal(store.restored.messages.length, 1);
+    const msg = store.restored.messages[0]!;
+    assert.equal(msg.machine, "laptop");
+    assert.equal(msg.state, "returned");
+    assert.match(msg.name, /laptop/);
+    assert.match(msg.name, /app/);
+  });
 });
 
 describe("a file it can't use", () => {
@@ -418,5 +438,11 @@ describe("attached files", () => {
     const { restored } = open(agentDir);
     assert.deepEqual(restored.box?.files, [file]);
     assert.deepEqual(restored.messages.map((m) => m.files), [[file]]);
+  });
+});
+
+describe("parseNewBound", () => {
+  it("returns null for empty remote machine name", () => {
+    assert.equal(parseNewBound("new-on \0/folder"), null);
   });
 });

@@ -173,7 +173,7 @@ for (const [name, leave] of leaves) {
 
 test("a message text becomes a new session's first message with + New session", (t) => {
   const tick = clock(t);
-  const h = written(tick, "alpha", (h) => h.click("+ New session"));
+  const h = written(tick, "alpha", (h) => { h.click("+ New session"); h.hit(KEY.enter); });
   tick();
   h.hit(KEY.enter);
   assert.equal(h.sent.length, 0);

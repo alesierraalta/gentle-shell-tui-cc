@@ -1,9 +1,21 @@
 // What the helper (`serve.ts`) and the client (`machines.ts`) agree on: one JSON object per line.
 import { createHash, randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { IMAGE_LIMITS, IMAGE_MIMES, type ImageMime } from "../attach/images.ts";
 import { isStagedImagePath, STAGE_BYTES } from "../attach/stage.ts";
 import { partAnswers } from "../answers/question.ts";
 import type { ActionRequest, ImageRef } from "../protocol/actions.ts";
+import { sanitizeText } from "../shared/sanitize.ts";
+
+export const MAX_REMOTE_PATH = 4096;
+
+/** True only when `value` is a non-empty string within length limits that `sanitizeText` (plus tab/CR/LF) leaves unchanged. */
+export function isCleanFolderPath(value: unknown, requireAbsolute: boolean): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_REMOTE_PATH) return false;
+  if (requireAbsolute && !isAbsolute(value)) return false;
+  if (/[\t\r\n]/.test(value)) return false;
+  return sanitizeText(value, MAX_REMOTE_PATH) === value;
+}
 
 export const PROTOCOL_VERSION = 1;
 export const REMOTE_LIMITS = {

@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
-import { createHerdr } from "../../src/herdr/index.ts";
+import { createHerdr, findHerdrSocket } from "../../src/herdr/index.ts";
 
 /** A `herdr` and the agent programs on a PATH of their own, and a server on its socket. */
 async function lab(t: { after(fn: () => void): void }, options: { reply?: (request: any) => object | null; pids?: number[]; machines?: object[]; close?: string; processInfo?: string } = {}) {
@@ -102,6 +102,19 @@ test("focuses a pane only when it runs that session's process", async (t) => {
   assert.equal(calls().some((c) => c.join(" ").includes("focus")), false);
   assert.equal(await herdr.focus({ paneId: "w1:p2", pid: 77, machine: null }), "focused");
   assert.deepEqual(calls().slice(-2), [["agent", "get", "w1:p2"], ["agent", "focus", "w1:p2"]]);
+});
+
+test("matches a machine by its configured hosts when command is a wrapper script", async (t) => {
+  const { env, calls } = await lab(t, {
+    pids: [77],
+    machines: [{ label: "box-label", ssh_target: "box.example", enabled: true }],
+  });
+  const herdr = createHerdr(env, [
+    { name: "box", command: ["/usr/local/bin/ssh-wrap", "alias"], hosts: ["box.example"] },
+  ])!;
+  assert.equal(await herdr.focus({ paneId: "w1:p2", pid: 77, machine: "box" }), "focused");
+  assert.deepEqual(calls()[0], ["machine", "list", "--json"]);
+  assert.deepEqual(calls()[1], ["--machine", "box-label", "pane", "process-info", "--pane", "w1:p2"]);
 });
 
 test("a pane id that could be read as an option is never passed on", async (t) => {
@@ -244,4 +257,40 @@ test("a pane is gone only when Herdr says it has none", async (t) => {
 test("confirm rejects non-numeric pid instead of matching undefined", async (t) => {
   const missing = await lab(t, { processInfo: `console.log(JSON.stringify({ result: { process_info: { shell_pid: 5, foreground_processes: [{}] } } }));` });
   assert.equal(await createHerdr(missing.env)!.inspect({ ...target, pid: undefined as unknown as number | null }), "not-that-session");
+});
+
+test("findHerdrSocket discovers default socket, reports none, ignores dead/client sockets, and refuses multiple", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "pcc-herdr-find-"));
+  const configDir = join(home, ".config", "herdr");
+  mkdirSync(join(configDir, "sessions"), { recursive: true });
+
+  const none = await findHerdrSocket({ HOME: home });
+  assert.equal(none.ok, false);
+  assert.match(none.ok ? "" : none.reason, /No Herdr server/);
+
+  const defaultSock = join(configDir, "herdr.sock");
+  const s1 = createServer().on("error", () => {});
+  await new Promise<void>((done) => s1.listen(defaultSock, done));
+  t.after(() => s1.close());
+
+  // herdr-client.sock is never a candidate even when live.
+  const clientSock = join(configDir, "herdr-client.sock");
+  const sClient = createServer().on("error", () => {});
+  await new Promise<void>((done) => sClient.listen(clientSock, done));
+  t.after(() => sClient.close());
+
+  const one = await findHerdrSocket({ HOME: home });
+  assert.deepEqual(one, { ok: true, socket: defaultSock, fromEnv: false });
+
+  const envOverride = await findHerdrSocket({ HOME: home, HERDR_ENV: "1", HERDR_SOCKET_PATH: "/custom.sock" });
+  assert.deepEqual(envOverride, { ok: true, socket: "/custom.sock", fromEnv: true });
+
+  const extraSock = join(configDir, "sessions", "work.sock");
+  const s2 = createServer().on("error", () => {});
+  await new Promise<void>((done) => s2.listen(extraSock, done));
+  t.after(() => s2.close());
+
+  const many = await findHerdrSocket({ HOME: home });
+  assert.equal(many.ok, false);
+  assert.match(many.ok ? "" : many.reason, /Multiple Herdr servers/);
 });

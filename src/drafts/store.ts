@@ -349,13 +349,31 @@ function clean(v: unknown): SavedDrafts | undefined {
   return { box, messages: messages as SavedMessage[] };
 }
 
+/** Unambiguous bound meaning for a new session: local is `"new <path>"`; remote is `"new-on <machine>\0<path>"`. */
+export const REMOTE_NEW_PREFIX = "new-on ";
+export function parseNewBound(as: string | undefined): { machine: string | null; folder: string } | null {
+  if (!as) return null;
+  if (as.startsWith(REMOTE_NEW_PREFIX)) {
+    const rest = as.slice(REMOTE_NEW_PREFIX.length);
+    const sep = rest.indexOf("\0");
+    if (sep <= 0) return null;
+    return { machine: rest.slice(0, sep), folder: rest.slice(sep + 1) };
+  }
+  if (as.startsWith("new ")) return { machine: null, folder: as.slice(4) };
+  return null;
+}
+
 /** A second box can't be shown, so it comes back the way a returned message does. */
 function asMessage({ text, to, bound: as, images, files }: NonNullable<SavedDrafts["box"]>): SavedMessage {
-  const [machine, sessionId] = (to && keyParts(to.key)) || [hostname(), ""];
+  const target = !to ? parseNewBound(as?.as) : null;
+  const [machine, sessionId] = (to && keyParts(to.key)) || [target?.machine ?? hostname(), ""];
+  const name = to?.name ?? (target
+    ? (target.machine ? `a new session on ${target.machine} in ${basename(target.folder)}` : `a new session in ${basename(target.folder)}`)
+    : "a new session");
   return {
     kind: !to ? "new" : as?.as.startsWith("answer ") ? "answer" : "message",
     machine, sessionId,
-    name: to?.name ?? (as?.as.startsWith("new ") ? `a new session in ${basename(as.as.slice(4))}` : "a new session"),
+    name,
     ...(to?.agent ? { agent: to.agent } : {}),
     text, bound: as, state: "returned", ...(images ? { images } : {}), ...(files ? { files } : {}),
   };

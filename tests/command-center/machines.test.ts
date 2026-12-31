@@ -213,6 +213,6 @@ test("a message that may have arrived is never called not sent", async () => {
   h.type("deploy now");
   h.press(KEY.enter, KEY.esc);
   await h.settle({ status: "timeout", retracted: false });
-  assert.match(h.screen(), /May have arrived at api: “deploy now”\s+Write it again/);
+  assert.match(h.screen(), /May have arrived at api on laptop: “deploy now”\s+Write it again/);
   assert.doesNotMatch(h.screen(), /Not sent/);
 });

@@ -1,16 +1,18 @@
 // The other machines, each behind one long-lived child process that runs `serve.ts` there. What a child says is
 // untrusted input. No shell, no retry of an action, and nothing here waits for a machine.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { ImageMime } from "../attach/images.ts";
 import { isStagedImagePath, isStagedPath, shortMessage, type Staged, type StagedImage, STAGE_BYTES, TOO_LARGE } from "../attach/stage.ts";
-import { type ActionOutcome, type ActionRequest, cleanData } from "../protocol/actions.ts";
+import { isPaneId } from "../herdr/index.ts";
+import { type ActionOutcome, type ActionRequest, CLEAN_DATA_ARRAY_LIMIT, cleanData } from "../protocol/actions.ts";
 import { obj, type Obj, text } from "../protocol/parse.ts";
 import { receivedRead } from "../protocol/received.ts";
 import type { MessageView, PartyView, ReadResult, SessionView, SkippedFile } from "../protocol/types.ts";
 import { sanitizeText } from "../shared/sanitize.ts";
 import type { MachineConfig } from "./config.ts";
-import { imagePieces, lineReader, PROTOCOL_VERSION, REMOTE_LIMITS, remoteRequest } from "./wire.ts";
+import { imagePieces, isCleanFolderPath, lineReader, PROTOCOL_VERSION, REMOTE_LIMITS, remoteRequest } from "./wire.ts";
 
 export { loadMachines, machinesFile, type MachineConfig } from "./config.ts";
 
@@ -28,7 +30,23 @@ export interface MachineView {
   lastSeen?: number;
   /** Its system, as Node names it, when its helper told one. */
   platform?: NodeJS.Platform;
+  /** True when the helper announced support for listing folders and starting sessions. */
+  startSession?: boolean;
 }
+
+export interface RemoteRepo {
+  path: string;
+  name: string;
+  label: string;
+}
+
+export type RemoteFolders =
+  | { ok: true; repos: RemoteRepo[]; incomplete: boolean; completions: string[]; truncated: boolean }
+  | { ok: false; code: string; message: string };
+
+export type RemoteStartResult =
+  | { ok: true; tabId: string; paneId?: string }
+  | { ok: false; unknown: boolean; code: string; message: string };
 
 /** `sessions` are the last known ones; while the machine is not online they are `unreachable` and can do nothing. */
 export interface MachineRead extends MachineView { sessions: SessionView[]; skipped: SkippedFile[] }
@@ -45,6 +63,8 @@ export interface MachinesOptions {
   /** First and longest wait before reconnecting. Default 1 s and 30 s. */
   retryMs?: number;
   maxRetryMs?: number;
+  /** Wait before retrying a machine with another protocol version. Default 5 min. */
+  incompatibleRetryMs?: number;
 }
 
 export interface Machines {
@@ -57,6 +77,10 @@ export interface Machines {
   stage(machine: string, text: string, options?: SendOptions): Promise<Staged>;
   /** Copies an image to a private file on that machine, piece by piece; `timeoutMs` is each piece's. Never throws and never retries. */
   stageImage(machine: string, image: { bytes: Buffer; mimeType: ImageMime }, options?: SendOptions): Promise<StagedImage>;
+  /** Lists known repos and optional folder path completions on that machine. */
+  folders(machine: string, prefix?: string, options?: SendOptions): Promise<RemoteFolders>;
+  /** Starts a new session in `cwd` on that machine with optional `text`. Never retries. */
+  startSession(machine: string, cwd: string, text: string | null, options?: SendOptions & { requestId?: string }): Promise<RemoteStartResult>;
   close(): void;
 }
 
@@ -64,15 +88,30 @@ export interface MergedResult extends ReadResult { machines: MachineView[] }
 
 /** Longer than the helper's own wait for the session, so its answer arrives first. */
 const SEND_TIMEOUT_MS = 20_000;
+const INCOMPATIBLE_RETRY_MS = 5 * 60_000;
 const OFF = { sendMessage: false, answerQuestion: false, cancelSubagent: false, abortTurn: false };
 const UNKNOWN: ActionOutcome = { status: "timeout", retracted: false };
+
+function incompatibleReason(name: string, version: unknown): string {
+  if (typeof version === "number" && Number.isFinite(version)) {
+    if (version < PROTOCOL_VERSION) return `protocol ${version} < ${PROTOCOL_VERSION}; update gentle-shell-tui-cc on ${name}`;
+    if (version > PROTOCOL_VERSION) return `protocol ${version} > ${PROTOCOL_VERSION}; update gentle-shell-tui-cc here`;
+  }
+  return `protocol ${sanitizeText(String(version), 20)} vs ${PROTOCOL_VERSION}; update gentle-shell-tui-cc on ${name} or here`;
+}
 
 export { sessionKey } from "../protocol/sessions.ts";
 
 function outcomeOf(value: unknown): ActionOutcome {
   const o = obj(value);
   switch (o?.status) {
-    case "accepted": return { status: "accepted", data: (cleanData(obj(o.data) ?? {}) as Obj) };
+    case "accepted": {
+      const raw = obj(o.data) ?? {};
+      const data = cleanData(raw) as Obj;
+      if (Array.isArray(raw.repos) && raw.repos.length > CLEAN_DATA_ARRAY_LIMIT) data.incomplete = true;
+      if (Array.isArray(raw.completions) && raw.completions.length > CLEAN_DATA_ARRAY_LIMIT) data.truncated = true;
+      return { status: "accepted", data };
+    }
     case "rejected": return { status: "rejected", code: text(o.code, 64) || "rejected", message: text(o.message) };
     case "unavailable": return { status: "unavailable", reason: text(o.reason) };
     case "timeout": return { status: "timeout", retracted: o.retracted === true };
@@ -92,7 +131,8 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
   const silenceMs = options.silenceMs ?? 15_000;
   const firstRetry = options.retryMs ?? 1000;
   const maxRetry = options.maxRetryMs ?? 30_000;
-  const waiting = new Map<number, (outcome: ActionOutcome) => void>();
+  const incompatibleRetryMs = options.incompatibleRetryMs ?? INCOMPATIBLE_RETRY_MS;
+  const waiting = new Map<number, (outcome: ActionOutcome, raw?: Obj) => void>();
   let status: MachineStatus = "connecting";
   let since: number | null = null;
   let reason: string | null = null;
@@ -103,6 +143,7 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
   let self = false;
   let stages = false;
   let images = false;
+  let startSessionCap = false;
   let lastSeen: number | undefined;
   let platform: NodeJS.Platform | undefined;
   let deadline: NodeJS.Timeout | undefined;
@@ -125,9 +166,12 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
     since ??= Date.now();
     status = as;
     reason = sanitizeText(why.replace(/\s+/g, " ").trim(), 200);
-    if (as === "incompatible") delay = maxRetry;
-    retry = setTimeout(start, delay);
-    delay = Math.min(delay * 2, maxRetry);
+    if (as === "incompatible") {
+      retry = setTimeout(start, incompatibleRetryMs);
+    } else {
+      retry = setTimeout(start, delay);
+      delay = Math.min(delay * 2, maxRetry);
+    }
     changed();
   }
 
@@ -159,7 +203,7 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
       try { message = obj(JSON.parse(line)); } catch { /* handled below */ }
       if (!message || (!greeted && message.type !== "hello")) return lose("it sent something that is not the protocol");
       if (message.type === "hello") {
-        if (message.version !== PROTOCOL_VERSION) return lose(`it speaks protocol version ${sanitizeText(String(message.version), 20)}, this side ${PROTOCOL_VERSION}`, "incompatible");
+        if (message.version !== PROTOCOL_VERSION) return lose(incompatibleReason(config.name, message.version), "incompatible");
         const theirs = text(message.hostname, 255).toLowerCase();
         if (theirs === own) { self = true; drop(); return changed(); }
         if (config.name.toLowerCase() === own) return lose("its name is this machine's hostname");
@@ -167,13 +211,14 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
         offset = typeof message.now === "number" && Number.isFinite(message.now) ? Date.now() - message.now : 0;
         stages = message.stages === true;
         images = message.images === true;
+        startSessionCap = message.startSession === true;
         greeted = true;
       } else if (message.type === "sessions") {
         latest = message;
       } else if (message.type === "heartbeat") {
         delay = firstRetry;
       } else if (message.type === "outcome" && typeof message.id === "number") {
-        waiting.get(message.id)?.(outcomeOf(message.outcome));
+        waiting.get(message.id)?.(outcomeOf(message.outcome), obj(obj(message.outcome)?.data));
       }
     };
     const apply = () => {
@@ -215,21 +260,30 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
   }
 
   const oldForImages = `The helper on ${config.name} is too old to take images. Update it there. Your message is still here.`;
+  const oldForStart = `The helper on ${config.name} is too old to start sessions. Update it there.`;
 
-  function ask(message: Obj, maxLine: number, { timeoutMs = SEND_TIMEOUT_MS, signal }: SendOptions): Promise<ActionOutcome> {
-    if (self || status !== "online" || !child) return Promise.resolve({ status: "unavailable", reason: "The machine is not connected" });
-    if (signal?.aborted) return Promise.resolve({ status: "unavailable", reason: "Cancelled before it was sent" });
+  function askWithRaw(message: Obj, maxLine: number, { timeoutMs = SEND_TIMEOUT_MS, signal }: SendOptions): Promise<{ outcome: ActionOutcome; raw?: Obj }> {
+    if (self || status !== "online" || !child) return Promise.resolve({ outcome: { status: "unavailable", reason: "The machine is not connected" } });
+    if (signal?.aborted) return Promise.resolve({ outcome: { status: "unavailable", reason: "Cancelled before it was sent" } });
     const id = ++sequence;
     const line = JSON.stringify({ id, ...message });
-    if (Buffer.byteLength(line) > maxLine) return Promise.resolve({ status: "rejected", code: "too_large", message: "Action too large" });
-    if (waiting.size >= REMOTE_LIMITS.pending) return Promise.resolve({ status: "unavailable", reason: "Too many actions waiting for this machine" });
+    if (Buffer.byteLength(line) > maxLine) {
+      return Promise.resolve({
+        outcome: {
+          status: "rejected",
+          code: "too_large",
+          message: `This message with its images or text is too large to send to ${config.name}. Nothing was sent.`,
+        },
+      });
+    }
+    if (waiting.size >= REMOTE_LIMITS.pending) return Promise.resolve({ outcome: { status: "unavailable", reason: "Too many actions waiting for this machine" } });
     const stdin = child.stdin;
     return new Promise((resolve) => {
-      const settle = (outcome: ActionOutcome) => {
+      const settle = (outcome: ActionOutcome, raw?: Obj) => {
         waiting.delete(id);
         clearTimeout(timer);
         signal?.removeEventListener("abort", unknown);
-        resolve(outcome);
+        resolve({ outcome, raw });
       };
       const unknown = () => settle(UNKNOWN);
       const timer = setTimeout(unknown, timeoutMs);
@@ -239,6 +293,9 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
     });
   }
 
+  const ask = (message: Obj, maxLine: number, options: SendOptions): Promise<ActionOutcome> =>
+    askWithRaw(message, maxLine, options).then((r) => r.outcome);
+
   start();
 
   return {
@@ -246,7 +303,7 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
     read(): MachineRead | undefined {
       if (self) return undefined;
       const sessions = status === "online" ? data.sessions : data.sessions.map((s) => ({ ...s, unreachable: true, capabilities: { ...OFF } }));
-      return { name: config.name, local: false, status, since, reason, ...(status !== "online" && lastSeen !== undefined ? { lastSeen } : {}), ...(platform ? { platform } : {}), sessions, skipped: data.skipped };
+      return { name: config.name, local: false, status, since, reason, ...(status !== "online" && lastSeen !== undefined ? { lastSeen } : {}), ...(platform ? { platform } : {}), ...(startSessionCap ? { startSession: true } : {}), sessions, skipped: data.skipped };
     },
     send(sessionId: string, request: ActionRequest, options: SendOptions): Promise<ActionOutcome> {
       // An older helper would drop the images and send the text alone.
@@ -283,6 +340,75 @@ function connect(config: MachineConfig, own: string, options: MachinesOptions, c
       }
       if (!isStagedImagePath(path)) return failed(`${config.name} didn't say where it saved the image. Your message is still here.`);
       return { ok: true, path };
+    },
+    async folders(prefix?: string, options: SendOptions = {}): Promise<RemoteFolders> {
+      if (self || status !== "online") return { ok: false, code: "unavailable", message: "The machine is not connected" };
+      if (!startSessionCap) return { ok: false, code: "old-helper", message: oldForStart };
+      const { outcome, raw } = await askWithRaw({ request: { kind: "folders", ...(prefix === undefined ? {} : { prefix }) } }, REMOTE_LIMITS.requestLine, options);
+      if (outcome.status === "accepted") {
+        const source = raw ?? {};
+        const rawRepos = Array.isArray(source.repos) ? source.repos : [];
+        let incomplete = source.incomplete === true || !Array.isArray(source.repos) || rawRepos.length > CLEAN_DATA_ARRAY_LIMIT;
+        const repos: RemoteRepo[] = [];
+        for (const entry of rawRepos.slice(0, CLEAN_DATA_ARRAY_LIMIT)) {
+          const r = obj(entry);
+          if (!r || !isCleanFolderPath(r.path, true) || typeof r.name !== "string" || typeof r.label !== "string") {
+            incomplete = true;
+            continue;
+          }
+          const name = sanitizeText(r.name, 256).replace(/[\t\r\n]/g, "");
+          const label = sanitizeText(r.label, 256).replace(/[\t\r\n]/g, "");
+          repos.push({ path: r.path, name, label });
+        }
+        const rawCompletions = Array.isArray(source.completions) ? source.completions : [];
+        let truncated = source.truncated === true || !Array.isArray(source.completions) || rawCompletions.length > CLEAN_DATA_ARRAY_LIMIT;
+        const completions: string[] = [];
+        for (const entry of rawCompletions.slice(0, CLEAN_DATA_ARRAY_LIMIT)) {
+          if (!isCleanFolderPath(entry, true)) {
+            truncated = true;
+            incomplete = true;
+            continue;
+          }
+          completions.push(entry);
+        }
+        return { ok: true, repos, incomplete, completions, truncated };
+      }
+      if (outcome.status === "rejected") {
+        return outcome.code === "invalid_action"
+          ? { ok: false, code: "old-helper", message: oldForStart }
+          : { ok: false, code: outcome.code, message: outcome.message };
+      }
+      if (outcome.status === "unavailable") return { ok: false, code: "unavailable", message: outcome.reason };
+      return { ok: false, code: "timeout", message: `${config.name} didn't answer in time.` };
+    },
+    async startSession(cwd: string, text: string | null, options: SendOptions & { requestId?: string } = {}): Promise<RemoteStartResult> {
+      if (self || status !== "online") return { ok: false, unknown: false, code: "unavailable", message: "The machine is not connected" };
+      if (!startSessionCap) return { ok: false, unknown: false, code: "old-helper", message: oldForStart };
+      const requestId = options.requestId ?? randomUUID();
+      const outcome = await ask({ request: { kind: "start_session", requestId, cwd, text } }, REMOTE_LIMITS.requestLine, options);
+      if (outcome.status === "accepted") {
+        const tabId = outcome.data.tabId;
+        const paneId = outcome.data.paneId;
+        if (!isPaneId(tabId) || (paneId !== undefined && !isPaneId(paneId))) {
+          return {
+            ok: false,
+            unknown: true,
+            code: "invalid_response",
+            message: `${config.name} did not return a valid tab or pane id. Look there before you send it again.`,
+          };
+        }
+        return { ok: true, tabId, ...(paneId !== undefined ? { paneId } : {}) };
+      }
+      if (outcome.status === "timeout") {
+        return { ok: false, unknown: true, code: "timeout", message: `The connection to ${config.name} ended before it said whether the session started.` };
+      }
+      if (outcome.status === "rejected") {
+        return outcome.code === "invalid_action"
+          ? { ok: false, unknown: false, code: "old-helper", message: oldForStart }
+          : { ok: false, unknown: false, code: outcome.code, message: outcome.message };
+      }
+      if (outcome.status === "unavailable") return { ok: false, unknown: false, code: "unavailable", message: outcome.reason };
+      return { ok: false, unknown: true, code: outcome.status, message: `The connection to ${config.name} ended before it said whether the session started.` };
     },
     kill: () => { if (child) killTree(child); },
     close(): void {
@@ -329,6 +455,16 @@ export function createMachines(configs: MachineConfig[], options: MachinesOption
       const machine = all.find((m) => m.name === name);
       if (closed || !machine) return { ok: false, reason: "unavailable", words: "Its machine is out of reach. Your message is still here." };
       return machine.stageImage(image, imageOptions);
+    },
+    async folders(name, prefix, folderOptions = {}) {
+      const machine = all.find((m) => m.name === name);
+      if (closed || !machine) return { ok: false, code: "unavailable", message: "The machine is not connected" };
+      return machine.folders(prefix, folderOptions);
+    },
+    async startSession(name, cwd, text, startOptions = {}) {
+      const machine = all.find((m) => m.name === name);
+      if (closed || !machine) return { ok: false, unknown: false, code: "unavailable", message: "The machine is not connected" };
+      return machine.startSession(cwd, text, startOptions);
     },
     close() {
       if (closed) return;

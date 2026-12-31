@@ -39,7 +39,7 @@ test("T23 buttons carry no key hints, and every alt+ shortcut still works", () =
   assert.doesNotMatch(screen, /Stop/);
   // The key bar under the screen is no button.
   assert.doesNotMatch(screen, /alt\+[nomrx]\b/);
-  h.press("\x1bn");
+  h.press("\x1bn", KEY.enter);
   assert.match(h.screen(), /New session in/);
   h.hit("\t", KEY.right, KEY.enter);
   h.press("\x1bm");
@@ -281,10 +281,10 @@ test("T23 with no sessions the screen is the question of the day over the messag
     const h = open([], { cols, rows });
     const lines = h.lines();
     const screen = lines.join("\n");
-    assert.match(screen, /What are you going to do today\?/, `${cols}x${rows}`);
+    assert.match(screen, /What do you want to get done\?/, `${cols}x${rows}`);
     assert.doesNotMatch(screen, /No live sessions|gentle-pi|No sessions|⌕|publishes/, `${cols}x${rows}`);
-    const heading = lines.findIndex((line) => line.includes("What are you going to do today?"));
-    const box = lines.findIndex((line) => /New session in here: write/.test(line));
+    const heading = lines.findIndex((line) => line.includes("What do you want to get done?"));
+    const box = lines.findIndex((line) => /Fix the login test/.test(line));
     assert.ok(heading >= 0 && box > heading, `${cols}x${rows}\n${screen}`);
     fits(h, cols, rows);
     // Typing still starts a new session.
@@ -297,7 +297,7 @@ test("T23 the heading goes as soon as there is a session", () => {
   const h = open([], { cols: 100, rows: 30 });
   h.screen();
   h.update([session("aaa")]);
-  assert.doesNotMatch(h.screen(), /What are you going to do today/);
+  assert.doesNotMatch(h.screen(), /What do you want to get done/);
   assert.match(h.screen(), /1 session/);
 });
 

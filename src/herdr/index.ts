@@ -1,8 +1,9 @@
 // What the Command Center asks of Herdr: start or resume a session in a tab behind, bring one to the front, and close one.
 import { execFile } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { connect } from "node:net";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { withPrivateFile } from "../protocol/safe-file.ts";
 import { isSessionFile } from "../protocol/transcripts.ts";
 import type { MachineConfig } from "../remote/config.ts";
@@ -17,7 +18,7 @@ export interface Target { paneId: string; pid: number | null; machine: string | 
 /** "session": the pane runs the session and closes with it; "shell": a shell waits behind it, and closes too. */
 export type Inspected = "session" | "shell" | Exclude<Focused, "focused">;
 export interface Herdr {
-  start(cwd: string, text: string | null): Promise<Started>;
+  start(cwd: string, text: string | null, extraEnv?: Record<string, string>): Promise<Started>;
   /** Starts a saved session again from its file, only if none of the `live` sessions is it; sends no message. */
   resume(cwd: string, file: string, live: readonly { id: string }[]): Promise<Started>;
   /** A tab this started. */
@@ -27,6 +28,31 @@ export interface Herdr {
   inspect(target: Target): Promise<Inspected>;
   /** Whether a pane of this machine is still there; "gone" only when Herdr says so. */
   pane(paneId: string): Promise<"there" | "gone" | "unknown">;
+  /** Folders of this machine's Herdr workspaces, read asynchronously from `herdr api snapshot`. */
+  workspaceFolders?(): Promise<string[]>;
+}
+
+/**
+ * Picks one folder per workspace from `herdr api snapshot`: the focused pane's cwd when present,
+ * otherwise the first pane in snapshot order with a non-empty cwd.
+ */
+export function parseWorkspaceFolders(reply: unknown): string[] {
+  const panes = (reply as { result?: { snapshot?: { panes?: unknown } } } | null)?.result?.snapshot?.panes;
+  if (!Array.isArray(panes)) return [];
+  const chosen = new Map<string, { cwd: string; focused: boolean }>();
+  for (const pane of panes) {
+    if (!pane || typeof pane !== "object") continue;
+    const p = pane as { workspace_id?: unknown; cwd?: unknown; focused?: unknown };
+    const ws = typeof p.workspace_id === "string" && p.workspace_id ? p.workspace_id : null;
+    const cwd = typeof p.cwd === "string" && p.cwd ? p.cwd : null;
+    if (!ws || !cwd) continue;
+    const focused = p.focused === true;
+    const existing = chosen.get(ws);
+    if (!existing || (focused && !existing.focused)) {
+      chosen.set(ws, { cwd, focused });
+    }
+  }
+  return [...chosen.values()].map((v) => v.cwd);
 }
 
 /** An id of Herdr's: never anything its command line could take for an option. */
@@ -38,10 +64,91 @@ const onPath = (name: string, path: string): string | undefined =>
     try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; }
   });
 
+export type HerdrSocketResult =
+  | { ok: true; socket: string; fromEnv: boolean }
+  | { ok: false; reason: string };
+
+function isSocketFile(path: string): boolean {
+  try { return statSync(path).isSocket(); } catch { return false; }
+}
+
+/** Probes a Unix socket with a short timeout; stale sockets from dead servers return false. */
+function isLiveSocket(path: string, timeoutMs = 250): Promise<boolean> {
+  if (!isSocketFile(path)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const socket = connect(path);
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+/**
+ * Finds the running Herdr API socket without relying on HERDR_ENV/HERDR_SOCKET_PATH.
+ * Probes each candidate so dead server sockets are ignored; never considers herdr-client.sock;
+ * refuses to guess when multiple live sockets are present.
+ */
+export async function findHerdrSocket(env: NodeJS.ProcessEnv = process.env): Promise<HerdrSocketResult> {
+  if (env.HERDR_ENV === "1" && env.HERDR_SOCKET_PATH) {
+    return { ok: true, socket: env.HERDR_SOCKET_PATH, fromEnv: true };
+  }
+  const configDir = env.HERDR_CONFIG_PATH
+    ? dirname(env.HERDR_CONFIG_PATH)
+    : join(env.HOME || homedir(), ".config", "herdr");
+  const candidates = new Set<string>();
+  const defaultSock = join(configDir, "herdr.sock");
+  if (isSocketFile(defaultSock)) candidates.add(defaultSock);
+
+  const sessionsDir = join(configDir, "sessions");
+  try {
+    for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+      if (entry.name === "herdr-client.sock") continue;
+      const full = join(sessionsDir, entry.name);
+      if (entry.name.endsWith(".sock") && isSocketFile(full)) {
+        candidates.add(full);
+      } else if (entry.isDirectory()) {
+        const nested = join(full, "herdr.sock");
+        if (isSocketFile(nested)) candidates.add(nested);
+      }
+    }
+  } catch {
+    // sessions directory absent or unreadable
+  }
+
+  const found: string[] = [];
+  for (const candidate of candidates) {
+    if (basename(candidate) === "herdr-client.sock") continue;
+    if (await isLiveSocket(candidate)) found.push(candidate);
+  }
+
+  if (found.length === 0) return { ok: false, reason: "No Herdr server is running on this machine" };
+  if (found.length > 1) return { ok: false, reason: "Multiple Herdr servers are running on this machine" };
+  return { ok: true, socket: found[0]!, fromEnv: false };
+}
+
 /** Null outside Herdr, where nothing can be started or brought to the front. */
 export function createHerdr(env: NodeJS.ProcessEnv, machines: MachineConfig[] = [], timeoutMs = 10_000): Herdr | null {
   const socket = env.HERDR_SOCKET_PATH;
   if (env.HERDR_ENV !== "1" || !socket) return null;
+  return createHerdrForSocket(socket, env, machines, timeoutMs);
+}
+
+/** Connects to an already-resolved Herdr socket path. */
+export function createHerdrForSocket(
+  socket: string,
+  env: NodeJS.ProcessEnv,
+  machines: MachineConfig[] = [],
+  timeoutMs = 10_000,
+  options: { preferGentleShell?: boolean } = {},
+): Herdr {
 
   const exec = (args: string[]) => new Promise<{ failed: boolean; stdout: string; stderr: string }>((resolve) => {
     execFile(env.HERDR_BIN_PATH || "herdr", args, { env, timeout: timeoutMs, maxBuffer: MAX_REPLY }, (error, stdout, stderr) => resolve({ failed: error !== null, stdout, stderr }));
@@ -79,7 +186,8 @@ export function createHerdr(env: NodeJS.ProcessEnv, machines: MachineConfig[] = 
     if (!isPaneId(paneId)) return "unavailable";
     let on: string[] = [];
     if (machine !== null) {
-      const hosts = machines.find((m) => m.name === machine)?.command ?? [];
+      const configured = machines.find((m) => m.name === machine);
+      const hosts = [...(configured?.command ?? []), ...(configured?.hosts ?? [])];
       const listed = await run(["machine", "list", "--json"]);
       const saved = (Array.isArray(listed) ? listed : []).find((entry) =>
         entry?.enabled !== false && isPaneId(entry?.label) && (entry.label === machine || hosts.includes(entry.target ?? entry.ssh_target)));
@@ -98,14 +206,52 @@ export function createHerdr(env: NodeJS.ProcessEnv, machines: MachineConfig[] = 
   const refused = (why: string): Started => ({ ok: false, unknown: false, why });
 
   /** Runs Pi with `args` in a tab behind; `shell` says it is gentle-shell that runs. */
-  const launch = async (cwd: string, args: (shell: boolean) => string[]): Promise<Started> => {
+  const launch = async (cwd: string, args: (shell: boolean) => string[], extraEnv?: Record<string, string>): Promise<Started> => {
     // Herdr would start it in the home folder instead.
     try { if (!statSync(cwd).isDirectory()) return refused("That folder is gone"); } catch { return refused("That folder is gone"); }
-    // gentle-shell sets this in every Pi it starts.
-    const shell = env.GENTLE_SHELL_USER_PI_HOME !== undefined;
-    const name = shell ? "gentle-shell" : "pi";
-    const program = onPath(name, env.PATH ?? "");
-    if (!program) return refused(`${name} is not on the PATH`);
+    let shell: boolean;
+    let program: string | undefined;
+    if (options.preferGentleShell) {
+      const home = env.HOME || homedir();
+      const searchPath = [
+        env.PATH ?? "",
+        join(home, ".local", "bin"),
+        join(home, ".npm-global", "bin"),
+        dirname(process.execPath),
+      ].filter(Boolean).join(delimiter);
+      const gs = onPath("gentle-shell", searchPath);
+      if (gs) {
+        shell = true;
+        program = gs;
+      } else {
+        const pi = onPath("pi", searchPath);
+        if (!pi) return refused("Neither gentle-shell nor pi was found");
+        shell = false;
+        program = pi;
+      }
+    } else {
+      // gentle-shell sets this in every Pi it starts.
+      shell = env.GENTLE_SHELL_USER_PI_HOME !== undefined;
+      const name = shell ? "gentle-shell" : "pi";
+      program = onPath(name, env.PATH ?? "");
+      if (!program) return refused(`${name} is not on the PATH`);
+    }
+    const launchEnv: Record<string, string> = options.preferGentleShell
+      ? {
+          PATH: [...new Set([
+            ...(env.PATH ?? "").split(delimiter).filter(Boolean),
+            join(env.HOME || homedir(), ".local", "bin"),
+            join(env.HOME || homedir(), ".npm-global", "bin"),
+            dirname(process.execPath),
+          ])].join(delimiter),
+          ...extraEnv,
+          ...(!shell && env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: env.PI_CODING_AGENT_DIR } : {}),
+        }
+      : {
+          PATH: env.PATH ?? "",
+          ...extraEnv,
+          ...(!shell && env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: env.PI_CODING_AGENT_DIR } : {}),
+        };
     const { reply, sent } = await request("layout.apply", {
       workspace_id: env.HERDR_WORKSPACE_ID ?? null,
       tab_label: basename(cwd),
@@ -113,7 +259,7 @@ export function createHerdr(env: NodeJS.ProcessEnv, machines: MachineConfig[] = 
       root: {
         type: "pane", cwd,
         command: [program, ...args(shell)],
-        env: { PATH: env.PATH ?? "", ...(!shell && env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: env.PI_CODING_AGENT_DIR } : {}) },
+        env: launchEnv,
       },
     });
     if (reply?.error) return refused(sanitizeText(String(reply.error.message ?? reply.error.code ?? "Herdr refused it"), 300));
@@ -125,12 +271,12 @@ export function createHerdr(env: NodeJS.ProcessEnv, machines: MachineConfig[] = 
   };
 
   return {
-    async start(cwd, text) {
-      if (text === null) return launch(cwd, () => []);
+    async start(cwd, text, extraEnv) {
+      if (text === null) return launch(cwd, () => [], extraEnv);
       // Pi reads a leading @ as a file and a leading / as a command, even after `--`.
       const message = /^[@/]/.test(text) ? ` ${text}` : text;
       // gentle-shell keeps the first `--` for itself.
-      return launch(cwd, (shell) => [...(shell ? ["--"] : []), "--", message]);
+      return launch(cwd, (shell) => [...(shell ? ["--"] : []), "--", message], extraEnv);
     },
 
     async resume(cwd, file, live) {
@@ -170,6 +316,11 @@ export function createHerdr(env: NodeJS.ProcessEnv, machines: MachineConfig[] = 
       // Herdr prints a refusal as JSON on stderr.
       if (json(stderr)?.error) return "unavailable";
       return !failed && json(stdout)?.result ? "closed" : "may-have-closed";
+    },
+
+    async workspaceFolders() {
+      const reply = await run(["api", "snapshot"]);
+      return parseWorkspaceFolders(reply);
     },
   };
 }

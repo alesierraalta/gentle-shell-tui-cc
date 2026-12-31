@@ -9,7 +9,7 @@ const lineWith = (lines: string[], text: string) => lines.find((l) => l.includes
 const chosenTitle = (lines: string[]) => lines.slice(lines.findIndex((l) => /^\s*(Context|\d+ of \d+ for you)/.test(l)) + 1).find((l) => l.trim() !== "")!;
 
 test("an empty fleet shows the question of the day over the box", () => {
-  assert.match(open([]).screen(), /What are you going to do today\?/);
+  assert.match(open([]).screen(), /What do you want to get done\?/);
 });
 
 test("the map shows each session in its machine's box with its state, project, model, tasks and running subagents", () => {
