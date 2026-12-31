@@ -66,7 +66,8 @@ test("with no machines file the screen is as before, and a bad one is told witho
   none.close();
   await none.opened;
   const bad = setup("{ not json");
-  assert.match(bad.screen(), /pi-command-center\.json: not valid JSON/);
+  const normalized = bad.screen().replace(/[│╭╮╰╯]+/g, " ").replace(/\s+/g, " ");
+  assert.match(normalized, /pi-command-center\.json: not valid JSON/);
   bad.close();
   await bad.opened;
 });
