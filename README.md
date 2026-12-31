@@ -461,7 +461,7 @@ Everything else is discarded and never shown or stored. Separately, the first pr
 
 - Without this package in the asking session, forms with several parts and multiple-choice questions are answered in its own terminal. So is a permission request, unless the session publishes it with its exact action, for **Allow once** or **Deny**.
 - A message over 4,000 characters goes as a private file the session is told to read, up to 1 MiB; typed answers are up to 2,000 characters.
-- A `gentle-shell` session refuses messages while it has an open question. It also refuses commands such as `/model` and `!` shell commands.
+- A `gentle-shell` session refuses messages while it has an open question. With the current public Gentle Shell, it also refuses messages while only an extension screen (such as another Command Center, the diagram editor, or a menu) is open there, until that screen is closed. It also refuses commands such as `/model` and `!` shell commands.
 - After 15 seconds without an answer, an action still unread by a `gentle-shell` session is taken back. If it was already read, it may still run, and the Command Center says so. For a plain `pi` session it stays queued.
 
 **Messages between sessions**

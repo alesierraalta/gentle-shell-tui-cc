@@ -726,6 +726,11 @@ export class CommandCenter implements Component, Focusable {
     if (chosen && this.find(chosen.key) && !this.shown().some((s) => sessionKey(s) === chosen.key)) this.query = "";
     // One that is back takes what was said of its going with it.
     if (chosen && !had && this.find(chosen.key) && this.status?.text === `“${chosen.name}” — This session closed.`) this.status = null;
+    // If a question arrives after a question_open screen refusal, replace the screen message with today's rule.
+    if (this.status?.action?.id?.startsWith("open-screen:")) {
+      const target = this.find(this.status.action.id.slice("open-screen:".length));
+      if (target && needsYou(target)) this.say("It has a question for you now.", ROLE.attention);
+    }
     // It stays the recipient: what was written for it goes to nobody else unless the user chooses.
     if (chosen && !this.find(chosen.key) && had) this.say(`“${chosen.name}” — This session closed.`, ROLE.attention);
     if (this.option && this.option.of !== this.question()) {
@@ -2083,12 +2088,19 @@ export class CommandCenter implements Component, Focusable {
         if (maybe && walk) walk.unsure = true;
         let drifted = false;
         const changed = outcome.status === "rejected" && outcome.code === "question_changed";
+        const current = this.find(to);
+        const screenOpen = request.kind === "send_prompt" && outcome.status === "rejected" && outcome.code === "question_open" && (!current || !needsYou(current));
+        const screenMsg = screenOpen ? `Not sent: “${name}” has something open in its own chat: a question, a menu or another screen. Close or answer it there and send again.` : null;
+        const openScreen = screenOpen && current && this.o.herdr && current.herdr?.paneId
+          ? { label: "Open session", id: `open-screen:${to}`, run: () => this.openSession(current) }
+          : undefined;
         // GPUI's sentence for an agent that didn't take a command or an image, without the publisher's code.
-        const why = request.kind === "send_prompt" && outcome.status === "rejected" && (request.images || outcome.code === "terminal_command" || outcome.code === "not_sent")
-          ? `Its agent didn't take your message, which is still here. ${oneLine(outcome.message)}` : null;
+        const why = screenMsg ?? (request.kind === "send_prompt" && outcome.status === "rejected" && (request.images || outcome.code === "terminal_command" || outcome.code === "not_sent")
+          ? `Its agent didn't take your message, which is still here. ${oneLine(outcome.message)}` : null);
         if (entry) { entry[1].maybe = maybe; entry[1].failed = why ?? this.outcome(outcome); drifted = this.bringBack(entry); }
         if (maybe) return { text: `${what}: no answer in time; it may have arrived`, tone: ROLE.attention };
         if (drifted && this.status) return { text: this.status.text, tone: this.status.tone, action: this.status.action };
+        if (screenMsg) return { text: screenMsg, tone: ROLE.attention, ...(openScreen ? { action: openScreen } : {}) };
         if (why) return { text: why, tone: ROLE.failure };
         // Without "Answer to …" before it, so that it is not cut short.
         if (changed) return { text: this.outcome(outcome), tone: ROLE.attention };

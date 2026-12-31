@@ -94,9 +94,23 @@ export function pendingOf(value: unknown): { pending?: Pending } {
   return Object.keys(pending).length ? { pending } : {};
 }
 
+const DIALOG_PROMPT_KINDS = new Set(["select", "confirm", "input", "editor"]);
+
+/** An extension screen (menu, editor, overlay) published as a content-free prompt with no dialog id or tool. */
+export function isEmptyScreenPrompt(value: unknown): boolean {
+  const q = obj(value);
+  if (!q || q.kind !== "prompt" || textOrNull(q.toolCallId, 256) !== null || textOrNull(q.tool, 256) !== null) return false;
+  const promptKind = textOrNull(q.promptKind, 64);
+  if (promptKind !== null && DIALOG_PROMPT_KINDS.has(promptKind)) return false;
+  const rawParts = list(q.questions, FEED_LIMITS.questions);
+  const parts = rawParts.length > 0 ? rawParts.map((p) => part(obj(p) ?? {})) : [part(q)];
+  return parts.every((p) => p.question.trim() === "" && p.options.length === 0 && p.header === null && p.context === undefined);
+}
+
 export function questionView(value: unknown): QuestionView | null {
   const q = obj(value);
   if (!q) return null;
+  if (isEmptyScreenPrompt(q)) return null;
   const kind = (["choice", "questionnaire", "prompt", "consent"] as const).find((k) => k === q.kind);
   if (!kind) return null;
   let parts = list(q.questions, FEED_LIMITS.questions).map((p) => part(obj(p) ?? {}));
@@ -223,7 +237,7 @@ function build(value: unknown, file: string, agentDir: string, o: Required<Pick<
     contextPercent: numOrNull(obj(root.context)?.percent),
     cost: num(obj(root.cost)?.total),
     ...turnsOf(obj(root.stats)?.turns),
-    state: STATES.find((s) => s === activity.state) ?? "idle",
+    state: isEmptyScreenPrompt(root.pendingQuestion) && activity.state === "blocked" ? "idle" : STATES.find((s) => s === activity.state) ?? "idle",
     activityLabel: text(activity.label),
     phase: textOrNull(activity.phaseLabel) ?? textOrNull(activity.phase),
     blockedLabel: textOrNull(activity.blockedLabel),

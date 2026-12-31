@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1]
+
+### Fixed
+
+- A session with only an extension screen open (such as another Command Center, the diagram editor, or a menu) is no longer shown as needing you.
+- When that session's Gentle Shell refuses a message while an extension screen is open, the status line says something is open there, keeps your text, and offers **Open session** (when running in Herdr), instead of asking you to answer a question that is not shown. With the current public Gentle Shell, the message is still refused until that screen is closed.
+
 ## [0.1.0]
 
 First version.

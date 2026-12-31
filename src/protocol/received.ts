@@ -4,7 +4,7 @@ import { isPaneId } from "../herdr/index.ts";
 import { sanitizeText } from "../shared/sanitize.ts";
 import { list, num, numOrNull, obj, text, textOrNull } from "./parse.ts";
 import { reasonOf } from "./letters.ts";
-import { job, pendingOf, questionView, turnsOf } from "./reader.ts";
+import { isEmptyScreenPrompt, job, pendingOf, questionView, turnsOf } from "./reader.ts";
 import { type ActivityState, type MessageView, NOTICE_LIMITS, type NoticeRecipient, type NoticeView, OUTCOME_LIMITS, type PartyView, type QuestionView, RECENT_LIMITS, type RecentView, type SessionView, type SkippedFile, type StepView, type SubagentLetter } from "./types.ts";
 import { FEED_LIMITS, TOWER_LIMITS, TRANSCRIPT_LIMITS } from "./wire.ts";
 
@@ -138,7 +138,7 @@ function session(value: unknown, machine: string, shift: Shift): SessionView | u
     contextPercent: numOrNull(s.contextPercent),
     cost: num(s.cost),
     ...turnsOf(s.turns),
-    state: STATES.find((x) => x === s.state) ?? "idle",
+    state: isEmptyScreenPrompt(s.question) && s.state === "blocked" ? "idle" : STATES.find((x) => x === s.state) ?? "idle",
     activityLabel: text(s.activityLabel),
     phase: textOrNull(s.phase),
     blockedLabel: textOrNull(s.blockedLabel),
